@@ -84,6 +84,13 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
 REXCVAR_DEFINE_BOOL(ge_vr_msg_panel, true, "VR",
                     "Show the text of ./ge_msg on a panel above the left controller (hidden when empty)");
+REXCVAR_DEFINE_BOOL(ge_vr_msg_on_hand, false, "VR",
+                    "Attach the message panel to the left controller instead of placing it low "
+                    "in front of you (visible when you look down)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_down, 0.55, "VR",
+                      "Message panel (look-down mode): metres below eye height");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_forward, 0.45, "VR",
+                      "Message panel (look-down mode): metres in front of you");
 REXCVAR_DEFINE_DOUBLE(ge_vr_msg_y, -0.10, "VR",
                       "Message panel height relative to the left controller, metres (negative = below)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_msg_z, 0.0, "VR",
@@ -1817,10 +1824,17 @@ class VrOutput {
   }
 
   // Adds the panel layer (above the left controller, tilted toward the eyes).
-  void AddMsgLayer(std::vector<XrCompositionLayerBaseHeader*>& layers) {
-    if (!REXCVAR_GET(ge_vr_msg_panel) || !actions_ready_ || hand_space_[0] == XR_NULL_HANDLE) {
-      return;
-    }
+  // Look-down placement: yaw the panel follows (only when the head turns
+  // well away from it, so it doesn't swim with small head movements).
+  float msg_yaw_ = 0.f;
+  bool msg_yaw_set_ = false;
+
+  void AddMsgLayer(std::vector<XrCompositionLayerBaseHeader*>& layers, const XrView* views,
+                   bool views_ok) {
+    const bool on_hand = REXCVAR_GET(ge_vr_msg_on_hand);
+    if (!REXCVAR_GET(ge_vr_msg_panel)) return;
+    if (on_hand && (!actions_ready_ || hand_space_[0] == XR_NULL_HANDLE)) return;
+    if (!on_hand && !views_ok) return;
     PollMsgFile();
     if (msg_dirty_) {
       msg_dirty_ = false;
@@ -1829,18 +1843,44 @@ class VrOutput {
     if (!msg_visible_) return;
     msg_layer_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     msg_layer_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    msg_layer_.space = hand_space_[0];
     msg_layer_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     msg_layer_.subImage.swapchain = msg_.handle;
     msg_layer_.subImage.imageRect = {{0, 0}, {int32_t(kMsgW), int32_t(kMsgH)}};
+    const float w = static_cast<float>(REXCVAR_GET(ge_vr_msg_width));
+    msg_layer_.size = {w, w * float(kMsgH) / float(kMsgW)};
+    if (!on_hand) {
+      // Low in front of the user, facing the eyes, like a laptop on your lap.
+      float hy = 0, hp = 0, hr = 0;
+      QuatToYawPitchRoll(views[0].pose.orientation, hy, hp, hr);
+      float diff = hy - msg_yaw_;
+      if (diff > 180.f) diff -= 360.f;
+      if (diff < -180.f) diff += 360.f;
+      if (!msg_yaw_set_ || std::fabs(diff) > 35.f) {
+        msg_yaw_ = hy;
+        msg_yaw_set_ = true;
+      }
+      const float down = static_cast<float>(REXCVAR_GET(ge_vr_msg_down));
+      const float fwd = static_cast<float>(REXCVAR_GET(ge_vr_msg_forward));
+      const float ry = msg_yaw_ * 0.017453292519943295f;
+      const XrVector3f& e0 = views[0].pose.position;
+      const XrVector3f& e1 = views[1].pose.position;
+      msg_layer_.space = local_space_;
+      msg_layer_.pose.position = {0.5f * (e0.x + e1.x) - std::sin(ry) * fwd,
+                                  0.5f * (e0.y + e1.y) - down,
+                                  0.5f * (e0.z + e1.z) - std::cos(ry) * fwd};
+      // Face the eyes: pitch the card up by the angle it is seen at.
+      const float tilt = std::atan2(down, fwd) * 57.29577951308232f;
+      msg_layer_.pose.orientation = YawPitchToQuat(msg_yaw_, -tilt);
+      layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&msg_layer_));
+      return;
+    }
+    msg_layer_.space = hand_space_[0];
     // Aim space: -Z along the controller, +Y up. By default the card hangs
     // below the controller, tilted about X so it faces up toward the eyes.
     const float a = static_cast<float>(REXCVAR_GET(ge_vr_msg_tilt)) * 0.017453292519943295f;
     msg_layer_.pose.orientation = {std::sin(0.5f * a), 0.f, 0.f, std::cos(0.5f * a)};
     msg_layer_.pose.position = {0.f, static_cast<float>(REXCVAR_GET(ge_vr_msg_y)),
                                 static_cast<float>(REXCVAR_GET(ge_vr_msg_z))};
-    const float w = static_cast<float>(REXCVAR_GET(ge_vr_msg_width));
-    msg_layer_.size = {w, w * float(kMsgH) / float(kMsgW)};
     layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&msg_layer_));
   }
 
@@ -2229,7 +2269,7 @@ class VrOutput {
         }
       }
       if (fs.shouldRender && have_image_) last_layer_immersive_ = immersive;
-      if (fs.shouldRender) AddMsgLayer(layers);
+      if (fs.shouldRender) AddMsgLayer(layers, views, views_ok);
       XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
       fei.displayTime = fs.predictedDisplayTime;
       fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
