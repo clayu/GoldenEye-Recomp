@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
@@ -1540,6 +1541,55 @@ void ge_vr_fov_override(PPCRegister& player) {
   STF32(base, player.u32 + 0x126Cu, g_vr_fov_value.load(std::memory_order_relaxed));
 #else
   (void)player;
+#endif
+}
+
+namespace {
+// True while the second (right-eye) render pass is running.
+std::atomic<bool> g_vr_second_pass{false};
+}  // namespace
+
+// sub_820AE0D8 advances the animation clock; run it only in the first pass.
+bool ge_vr_skip_anim_tick() { return g_vr_second_pass.load(std::memory_order_relaxed); }
+
+// VR stereo. The main loop calls the frame render (sub_82188D50, which also
+// presents) once per tick at 0x8218A058. During head-tracked play, tag that
+// pass as the left eye, then (post hook, before the next instruction) render
+// it again as the right eye. The camera is moved sideways only around the
+// render passes, so game logic never sees it. CPU registers are restored after
+// the extra pass so the loop continues exactly as before.
+void ge_vr_render_pre(PPCRegister& r1) {
+#ifdef GE_HAVE_VR
+  (void)r1;
+  const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
+  ge::vr::SetRenderEye(stereo ? 0 : -1);
+  // TODO: camera offset -HalfEyeSeparationGameUnits() along the camera's right
+  // axis, once the camera position field is known.
+#else
+  (void)r1;
+#endif
+}
+
+void ge_vr_render_post(PPCRegister& r1) {
+#ifdef GE_HAVE_VR
+  const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
+  if (!stereo) {
+    ge::vr::SetRenderEye(-1);
+    return;
+  }
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const PPCContext saved = *ctx;
+  ge::vr::SetRenderEye(1);
+  // TODO: camera offset +HalfEyeSeparationGameUnits().
+  ctx->r1.u64 = r1.u64;
+  ctx->r3.u64 = static_cast<uint64_t>(r1.u32 + 208u);  // same argument as the original call
+  g_vr_second_pass.store(true, std::memory_order_relaxed);
+  sub_82188D50(*ctx, base);
+  g_vr_second_pass.store(false, std::memory_order_relaxed);
+  *ctx = saved;
+  ge::vr::SetRenderEye(-1);
+#else
+  (void)r1;
 #endif
 }
 

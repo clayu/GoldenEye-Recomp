@@ -25,6 +25,13 @@ void SetTickRenderState(bool immersive, float yaw_deg, float pitch_deg, float fo
 // Crosshair position written this tick (screen-normalised, +X right, +Y down),
 // shown as a reticle in the headset for the matching frame.
 void SetTickCrosshair(bool valid, float x, float y);
+// Stereo: which eye the next rendered frame is for (-1 = mono, 0 = left,
+// 1 = right). Set by the render hooks around each render pass.
+void SetRenderEye(int eye);
+// Whether to render once per eye this tick, and the camera offset to use.
+bool StereoWanted();
+// Half the eye separation in game units (the camera moves +/- this).
+float HalfEyeSeparationGameUnits();
 // Extra pitch (degrees, + = up) added to the controller's aim ray.
 float AimPitchOffset();
 

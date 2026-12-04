@@ -57,6 +57,11 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_vertical_offset, 0.0, "VR",
 REXCVAR_DEFINE_INT32(ge_vr_capture_delay_ms, 6, "VR",
                      "Wait this long after a guest frame is displayed before capturing it, so the "
                      "presenter has finished writing it");
+REXCVAR_DEFINE_BOOL(ge_vr_stereo, true, "VR",
+                    "Render the 3D view once per eye each tick (true stereo)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_ipd_mm, 64.0, "VR", "Eye separation (IPD) in millimetres");
+REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 0.0, "VR",
+                      "Game units per metre for the eye separation (0 = no separation yet)");
 REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
                     "Aim the gun with the right controller instead of the view centre");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");
@@ -101,6 +106,7 @@ struct RenderState {
   float yaw = 0, pitch = 0, fov_v = 60;
   bool crosshair = false;
   float cx = 0, cy = 0;
+  int eye = -1;  // -1 mono, 0 left, 1 right
 };
 std::mutex g_state_mutex;
 HeadState g_head;
@@ -128,7 +134,7 @@ HandAim g_hand_aim;  // guarded by g_state_mutex
 // copies the image into the headset swapchain: no CPU readback, and each
 // image carries exactly the state of the frame it came from.
 // ===========================================================================
-constexpr int kShareSlots = 3;
+constexpr int kShareSlots = 4;  // two eyes x two in flight
 struct SharedFrame {
   uint64_t value = 0;  // timeline value signalled when the copy completes
   int slot = -1;
@@ -138,7 +144,7 @@ struct SharedFrame {
 };
 struct ShareExports {
   bool ready = false;
-  int mem_fd[kShareSlots] = {-1, -1, -1};
+  int mem_fd[kShareSlots] = {-1, -1, -1, -1};
   VkDeviceSize mem_size[kShareSlots] = {};
   int sem_fd = -1;
   uint32_t width = 0, height = 0;
@@ -147,7 +153,8 @@ struct ShareExports {
 };
 std::mutex g_share_mutex;
 ShareExports g_share_exports;   // guarded by g_share_mutex
-SharedFrame g_share_latest;     // guarded by g_share_mutex
+SharedFrame g_share_latest;     // guarded by g_share_mutex (newest frame, any eye)
+SharedFrame g_share_eye[2];     // guarded by g_share_mutex (newest frame per eye)
 std::atomic<int> g_share_format{VK_FORMAT_R8G8B8A8_UNORM};  // set by the VR side
 std::atomic<bool> g_share_failed{false};
 
@@ -430,6 +437,7 @@ void OnGuestOutputRefreshed(const rex::ui::vulkan::VulkanDevice* device, VkImage
   }
   std::lock_guard<std::mutex> lock(g_share_mutex);
   g_share_latest = {value, slot, st, width, height, p.generation};
+  if (st.eye == 0 || st.eye == 1) g_share_eye[st.eye] = g_share_latest;
 }
 
 size_t QueueDepth() {
@@ -999,10 +1007,19 @@ class VrOutput {
   // true if a frame was shown (sets image_state_ when it is a new one).
   bool ShareToSwapchain(Swapchain& sc) {
     SharedFrame f;
-    ShareExports ex;
     {
       std::lock_guard<std::mutex> lock(g_share_mutex);
       f = g_share_latest;
+    }
+    return CopySharedFrame(sc, f, -1);
+  }
+
+  // Copy shared frame `f` into swapchain `sc`. eye = -1 for the mono path
+  // (updates image_state_ bookkeeping), 0/1 for a stereo eye.
+  bool CopySharedFrame(Swapchain& sc, const SharedFrame& f, int eye) {
+    ShareExports ex;
+    {
+      std::lock_guard<std::mutex> lock(g_share_mutex);
       ex = g_share_exports;
     }
     if (!f.value || !ex.ready || f.generation != ex.generation) return false;
@@ -1081,6 +1098,11 @@ class VrOutput {
     vkWaitForFences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(sc.handle, &ri);
+    if (eye >= 0) {
+      eye_state_[eye] = f.state;
+      eye_value_[eye] = f.value;
+      return true;
+    }
     if (f.value != uploaded_seq_) {
       uploaded_seq_ = f.value;
       pending_state_ = f.state;
@@ -1090,6 +1112,22 @@ class VrOutput {
     }
     have_image_ = true;
     return false;
+  }
+
+  // Stereo: copy the newest left and right frames if both are recent and from
+  // the same pair of render passes. Returns true if stereo images are ready.
+  bool ShareStereoToSwapchains() {
+    SharedFrame l, r;
+    {
+      std::lock_guard<std::mutex> lock(g_share_mutex);
+      l = g_share_eye[0];
+      r = g_share_eye[1];
+    }
+    // The right eye is rendered right after the left one in the same tick.
+    if (!l.value || !r.value || r.value != l.value + 1 || l.generation != r.generation) {
+      return false;
+    }
+    return CopySharedFrame(screen_, l, 0) && CopySharedFrame(screen_r_, r, 1);
   }
 
   bool EnsureSwapchain(Swapchain& sc, uint32_t w, uint32_t h) {
@@ -1425,7 +1463,11 @@ class VrOutput {
       if (fs.shouldRender) {
         const auto t_up0 = std::chrono::steady_clock::now();
         const bool shared = ShareActive();
-        if (shared ? ShareToSwapchain(screen_) : UploadGuestImage(screen_)) {
+        stereo_ready_ = shared && REXCVAR_GET(ge_vr_stereo) && ShareStereoToSwapchains();
+        if (stereo_ready_) {
+          have_image_ = true;
+          image_state_ = eye_state_[0];
+        } else if (shared ? ShareToSwapchain(screen_) : UploadGuestImage(screen_)) {
           upload_ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t_up0).count();
           const RenderState& st = pending_state_;
@@ -1459,12 +1501,16 @@ class VrOutput {
         const float half_h = std::atan(std::tan(half_v) * aspect);
         const XrQuaternionf orient = YawPitchToQuat(presented.yaw, presented.pitch);
         for (int eye = 0; eye < 2; ++eye) {
-          pviews[eye].pose.orientation = orient;
+          // In stereo each eye shows its own render pass, declared with the
+          // state it was rendered with.
+          const RenderState& es = stereo_ready_ ? eye_state_[eye] : presented;
+          pviews[eye].pose.orientation = stereo_ready_ ? YawPitchToQuat(es.yaw, es.pitch) : orient;
           pviews[eye].pose.position = views[eye].pose.position;
           const float voff = static_cast<float>(REXCVAR_GET(ge_vr_vertical_offset)) * kDeg2Rad;
           pviews[eye].fov = {-half_h * corr, half_h * corr, half_v * corr + voff,
                              -half_v * corr + voff};
-          pviews[eye].subImage.swapchain = screen_.handle;
+          pviews[eye].subImage.swapchain =
+              (stereo_ready_ && eye == 1) ? screen_r_.handle : screen_.handle;
           pviews[eye].subImage.imageRect = {{0, 0},
                                             {int32_t(screen_.width), int32_t(screen_.height)}};
         }
@@ -1574,6 +1620,10 @@ class VrOutput {
   int64_t swap_format_ = 0;
   Swapchain screen_;
   Swapchain reticle_;
+  Swapchain screen_r_;  // right eye (stereo)
+  RenderState eye_state_[2];
+  uint64_t eye_value_[2] = {0, 0};
+  bool stereo_ready_ = false;
   XrCompositionLayerQuad reticle_layer_{XR_TYPE_COMPOSITION_LAYER_QUAD};
   std::string runtime_name_;
   PFN_xrGetVulkanGraphicsRequirements2KHR xrGetVulkanGraphicsRequirements2KHR_ = nullptr;
@@ -1679,6 +1729,18 @@ void SetTickCrosshair(bool valid, float x, float y) {
   g_tick_state.crosshair = valid;
   g_tick_state.cx = x;
   g_tick_state.cy = y;
+}
+
+void SetRenderEye(int eye) {
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  g_tick_state.eye = eye;
+}
+
+bool StereoWanted() { return REXCVAR_GET(ge_vr_stereo); }
+
+float HalfEyeSeparationGameUnits() {
+  return static_cast<float>(0.5 * REXCVAR_GET(ge_vr_ipd_mm) * 0.001 *
+                            REXCVAR_GET(ge_vr_world_scale));
 }
 
 float AimPitchOffset() { return static_cast<float>(REXCVAR_GET(ge_vr_aim_pitch_offset)); }
