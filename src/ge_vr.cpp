@@ -1589,11 +1589,12 @@ class VrOutput {
   // Stereo: copy the newest left and right frames if both are recent and from
   // the same pair of render passes. Returns true if stereo images are ready.
   bool ShareStereoToSwapchains() {
-    SharedFrame l, r;
+    SharedFrame l, r, latest;
     {
       std::lock_guard<std::mutex> lock(g_share_mutex);
       l = g_share_eye[0];
       r = g_share_eye[1];
+      latest = g_share_latest;
     }
     // Left and right are presented back to back, so the newest of each are
     // adjacent frames (either order, depending on which arrived last).
@@ -1601,6 +1602,11 @@ class VrOutput {
     if (!l.value || !r.value || diff != 1 || l.generation != r.generation) {
       return false;
     }
+    // The pair must also be the newest output. When stereo stops (watch,
+    // pause, cutscene) the last pair stays in g_share_eye; without this check
+    // the headset kept showing that frozen full-view pair instead of falling
+    // back to the mono virtual screen.
+    if (latest.value > std::max(l.value, r.value)) return false;
     return CopySharedFrame(screen_, l, 0) && CopySharedFrame(screen_r_, r, 1);
   }
 
