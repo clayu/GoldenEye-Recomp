@@ -1580,16 +1580,28 @@ void ge_vr_head_camera(uint8_t* base) {
       s_have = false;
       g_vr_aim_loop_reset = false;
     }
-    static float s_wx = 0.f, s_wy = 0.f;
+    // Write = wanted + bias. The bias is learned from the game's response and
+    // kept separately, so the write always follows the hand immediately.
+    static float s_wx = 0.f, s_wy = 0.f;  // last values written
+    static float s_bx = 0.f, s_by = 0.f;  // learned bias
     const float got_x = LDF32(base, player + 0x10A8u), got_y = fy * LDF32(base, player + 0x10ACu);
     if (!s_have || !std::isfinite(got_x) || !std::isfinite(got_y)) {
-      s_wx = want_x;
-      s_wy = want_y;
-    } else {
-      auto clampw = [](float v) { return std::fmax(-3.f, std::fmin(3.f, v)); };
-      s_wx = clampw(s_wx + (want_x - got_x));
-      s_wy = clampw(s_wy + (want_y - got_y));
+      s_bx = s_by = 0.f;
+    } else if (got_x != s_wx || got_y != s_wy) {
+      // Learn only when the game has updated the crosshair since our last
+      // write: if this hook runs again before the game's next update, the
+      // value read back is just our own, and "correcting" it makes the aim
+      // wobble.
+      // Anti-windup: the game pulls about 14% toward its own target, so the
+      // needed bias stays well under 0.3. A larger one means the game held or
+      // clamped the crosshair for a while (screen edge, firing); unbounded,
+      // it would make the aim jump when the game lets go.
+      constexpr float kMaxBias = 0.3f;
+      s_bx = std::fmax(-kMaxBias, std::fmin(kMaxBias, s_bx + (want_x - got_x)));
+      s_by = std::fmax(-kMaxBias, std::fmin(kMaxBias, s_by + (want_y - got_y)));
     }
+    s_wx = std::fmax(-1.5f, std::fmin(1.5f, want_x + s_bx));
+    s_wy = std::fmax(-1.5f, std::fmin(1.5f, want_y + s_by));
     STF32(base, player + 0x10A8u, s_wx);
     STF32(base, player + 0x10ACu, fy * s_wy);
     STF32(base, player + 0x10BCu, s_wx);
