@@ -73,6 +73,9 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
 REXCVAR_DEFINE_BOOL(ge_vr_reticle, true, "VR", "Show a reticle where the gun is aimed");
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_size, 1.0, "VR", "Reticle size in degrees");
+REXCVAR_DEFINE_BOOL(ge_vr_reticle_auto_depth, true, "VR",
+                    "Place the reticle at the depth of the surface under the crosshair, "
+                    "measured from the stereo pair (falls back to ge_vr_reticle_distance)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_distance, 500.0, "VR",
                       "Reticle distance in metres. The game image is mono (perceived at "
                       "infinity), so the reticle must be far away too or each eye sees it offset");
@@ -189,6 +192,11 @@ struct Producer {
   PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
   PFN_vkCmdBlitImage CmdBlitImage = nullptr;
   PFN_vkQueueSubmit QueueSubmit = nullptr;
+  PFN_vkCreateBuffer CreateBuffer = nullptr;
+  PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
+  PFN_vkBindBufferMemory BindBufferMemory = nullptr;
+  PFN_vkMapMemory MapMemory = nullptr;
+  PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer = nullptr;
   VkCommandPool pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd[kShareSlots] = {};
   VkFence fence[kShareSlots] = {};
@@ -226,6 +234,8 @@ bool ProducerInit(const rex::ui::vulkan::VulkanDevice* device) {
   GE_P(GetSemaphoreFdKHR) GE_P(CreateCommandPool) GE_P(AllocateCommandBuffers) GE_P(CreateFence)
   GE_P(WaitForFences) GE_P(ResetFences) GE_P(ResetCommandBuffer) GE_P(BeginCommandBuffer)
   GE_P(EndCommandBuffer) GE_P(CmdPipelineBarrier) GE_P(CmdBlitImage) GE_P(QueueSubmit)
+  GE_P(CreateBuffer) GE_P(GetBufferMemoryRequirements) GE_P(BindBufferMemory) GE_P(MapMemory)
+  GE_P(CmdCopyImageToBuffer)
 #undef GE_P
   VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -339,8 +349,248 @@ bool ProducerCreateImages(uint32_t w, uint32_t h) {
   return true;
 }
 
+// ------------------------------------------------------------ depth probe --
+// Measures the distance to the surface under the crosshair from the stereo
+// pair itself. Each eye's frame copies a thin strip around the crosshair to
+// host memory; once both eyes of a frame have landed, the left eye's centre
+// patch is block-matched along the right eye's strip. With the clip-space eye
+// offset, a point at view depth z (game units) is shifted by +/- s*P00/z in
+// NDC (s = half eye separation), so the NDC disparity is d = 2*s*P00/z and
+// z_m = z / world_scale = ipd_m * P00 / d: the world scale cancels.
+namespace depth {
+constexpr int kHalfTemplate = 32;   // template: 64 px wide, centred on the crosshair
+constexpr int kMaxDisparity = 320;  // px; about 0.13 m at 2560 px wide, 95 deg
+constexpr int kStripW = 2 * kHalfTemplate + kMaxDisparity;
+constexpr int kStripH = 16;
+constexpr VkDeviceSize kBufBytes = VkDeviceSize(kStripW) * kStripH * 4;
+
+struct Strip {
+  bool valid = false;
+  int x0 = 0, y0 = 0, w = 0, h = 0;  // copied rect in the output image
+  int cx = 0;                        // crosshair column in the output image
+  int img_w = 0;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  int slot = -1;                     // producer slot whose fence covers the copy
+};
+struct Pair {
+  Strip eye[2];
+  uint64_t id = 0;
+  bool processed = true;
+};
+
+VkBuffer g_buf[2][2] = {};  // [pair parity][eye]
+void* g_ptr[2][2] = {};
+bool g_ready = false, g_failed = false;
+Pair g_pairs[2];
+uint64_t g_pair_id = 0;
+
+// Result, read by the VR thread. Metres along the view axis; <= 0 = unknown.
+std::atomic<float> g_depth_m{0.f};
+std::atomic<int64_t> g_depth_time_ms{0};
+
+bool Init(Producer& p) {
+  VkPhysicalDeviceMemoryProperties mp;
+  p.GetPhysicalDeviceMemoryProperties(p.phys, &mp);
+  for (int i = 0; i < 2; ++i) {
+    for (int e = 0; e < 2; ++e) {
+      VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      bci.size = kBufBytes;
+      bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      if (p.CreateBuffer(p.dev, &bci, nullptr, &g_buf[i][e]) != VK_SUCCESS) return false;
+      VkMemoryRequirements mr;
+      p.GetBufferMemoryRequirements(p.dev, g_buf[i][e], &mr);
+      const VkMemoryPropertyFlags want =
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      uint32_t type = UINT32_MAX;
+      for (uint32_t t = 0; t < mp.memoryTypeCount; ++t) {
+        if ((mr.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & want) == want) {
+          type = t;
+          break;
+        }
+      }
+      if (type == UINT32_MAX) return false;
+      VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      mai.allocationSize = mr.size;
+      mai.memoryTypeIndex = type;
+      VkDeviceMemory mem;
+      if (p.AllocateMemory(p.dev, &mai, nullptr, &mem) != VK_SUCCESS) return false;
+      if (p.BindBufferMemory(p.dev, g_buf[i][e], mem, 0) != VK_SUCCESS) return false;
+      if (p.MapMemory(p.dev, mem, 0, VK_WHOLE_SIZE, 0, &g_ptr[i][e]) != VK_SUCCESS) return false;
+    }
+  }
+  g_ready = true;
+  return true;
+}
+
+// Luminance-ish value of one texel (format of the guest output image).
+inline float Texel(const uint8_t* px, VkFormat fmt) {
+  uint32_t v;
+  std::memcpy(&v, px, 4);
+  switch (fmt) {
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      return float((v & 0x3FF) + ((v >> 10) & 0x3FF) * 2 + ((v >> 20) & 0x3FF)) * 0.25f;
+    default:
+      return float((v & 0xFF) + ((v >> 8) & 0xFF) * 2 + ((v >> 16) & 0xFF)) * 1.0f;
+  }
+}
+
+float StereoP00();
+
+// Block-match one completed pair; updates g_depth_m.
+void Process(const Pair& pr, int parity) {
+  const Strip& L = pr.eye[0];
+  const Strip& R = pr.eye[1];
+  if (!L.valid || !R.valid || L.x0 != R.x0 || L.y0 != R.y0 || L.w != R.w || L.h != R.h) return;
+  const int w = L.w, h = L.h;
+  const auto* lp = static_cast<const uint8_t*>(g_ptr[parity][0]);
+  const auto* rp = static_cast<const uint8_t*>(g_ptr[parity][1]);
+  static thread_local std::vector<float> lum_l, lum_r;
+  lum_l.resize(size_t(w) * h);
+  lum_r.resize(size_t(w) * h);
+  for (int i = 0; i < w * h; ++i) {
+    lum_l[i] = Texel(lp + i * 4, L.format);
+    lum_r[i] = Texel(rp + i * 4, R.format);
+  }
+  // Template columns in strip coordinates.
+  const int t0 = std::max(0, L.cx - kHalfTemplate - L.x0);
+  const int t1 = std::min(w, L.cx + kHalfTemplate - L.x0);
+  if (t1 - t0 < kHalfTemplate) return;
+  const int max_d = std::min(kMaxDisparity, t0);  // R[x - d] must stay inside the strip
+  // Template mean and contrast: flat regions (sky, fog) can't be matched.
+  double mean_l = 0;
+  for (int y = 0; y < h; ++y)
+    for (int x = t0; x < t1; ++x) mean_l += lum_l[y * w + x];
+  const int n = h * (t1 - t0);
+  mean_l /= n;
+  double var_l = 0;
+  for (int y = 0; y < h; ++y)
+    for (int x = t0; x < t1; ++x) {
+      const double dv = lum_l[y * w + x] - mean_l;
+      var_l += dv * dv;
+    }
+  const double sd_l = std::sqrt(var_l / n);
+  const double scale = (L.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                        L.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+                           ? 1023.0
+                           : 255.0;
+  if (sd_l < 0.02 * scale) return;  // too flat
+  // Zero-mean SAD over disparities 0..max_d.
+  static thread_local std::vector<double> cost;
+  cost.assign(size_t(max_d) + 1, 0.0);
+  for (int d = 0; d <= max_d; ++d) {
+    double mean_r = 0;
+    for (int y = 0; y < h; ++y)
+      for (int x = t0; x < t1; ++x) mean_r += lum_r[y * w + x - d];
+    mean_r /= n;
+    double sad = 0;
+    for (int y = 0; y < h; ++y)
+      for (int x = t0; x < t1; ++x)
+        sad += std::fabs((lum_l[y * w + x] - mean_l) - (lum_r[y * w + x - d] - mean_r));
+    cost[d] = sad / n;
+  }
+  int best = 0;
+  for (int d = 1; d <= max_d; ++d)
+    if (cost[d] < cost[best]) best = d;
+  // Confidence: the best match must clearly beat the typical one.
+  std::vector<double> sorted(cost.begin(), cost.end());
+  std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+  const double median = sorted[sorted.size() / 2];
+  const bool confident = cost[best] < 0.6 * median;
+  double sub = best;
+  if (best > 0 && best < max_d) {
+    const double c0 = cost[best - 1], c1 = cost[best], c2 = cost[best + 1];
+    const double den = c0 - 2 * c1 + c2;
+    if (den > 1e-9) sub = best + 0.5 * (c0 - c2) / den;
+  }
+  // Disparity in NDC; z_m = ipd_m * P00 / d_ndc.
+  const double d_ndc = 2.0 * sub / double(L.img_w);
+  const double ipd_m = REXCVAR_GET(ge_vr_ipd_mm) * 0.001;
+  const double p00 = StereoP00();
+  double z_m = d_ndc > 1e-5 ? ipd_m * p00 / d_ndc : 1000.0;  // 0 disparity: far away
+  z_m = std::clamp(z_m, 0.15, 1000.0);
+  static int log_count = 0;
+  if (++log_count % 120 == 0 || REXCVAR_GET(ge_vr_stereo_debug)) {
+    REXLOG_INFO("GEVRDEPTH disparity {:.2f} px -> {:.2f} m (best cost {:.1f}, median {:.1f}, "
+                "contrast {:.1f}, {})",
+                sub, z_m, cost[best], median, sd_l, confident ? "ok" : "rejected");
+  }
+  if (!confident) return;
+  // Smooth in disparity (inverse depth): steady at range, quick up close.
+  const float prev = g_depth_m.load(std::memory_order_relaxed);
+  const double inv_prev = prev > 0 ? 1.0 / prev : 1.0 / z_m;
+  const double inv = inv_prev + 0.35 * (1.0 / z_m - inv_prev);
+  g_depth_m.store(float(1.0 / inv), std::memory_order_relaxed);
+  g_depth_time_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count(),
+                        std::memory_order_relaxed);
+}
+
+// Called by the producer while the guest output image is in TRANSFER_SRC
+// layout: records the strip copy for this frame's eye.
+void Record(Producer& p, VkCommandBuffer cb, VkImage image, VkFormat format, uint32_t width,
+            uint32_t height, int eye, const RenderState& st, int slot) {
+  if (g_failed || eye < 0 || !REXCVAR_GET(ge_vr_reticle_auto_depth)) return;
+  if (!g_ready && !Init(p)) {
+    REXLOG_WARN("GEVR depth probe: init failed; reticle stays at a fixed distance");
+    g_failed = true;
+    return;
+  }
+  if (eye == 0) {
+    // New pair. Before reusing the older pair's buffers, finish it.
+    const int parity = int((g_pair_id + 1) & 1);
+    Pair& old = g_pairs[parity];
+    if (!old.processed && old.eye[1].valid) {
+      for (int e = 0; e < 2; ++e) {
+        const int s = old.eye[e].slot;
+        if (s >= 0 && p.fence_pending[s]) p.WaitForFences(p.dev, 1, &p.fence[s], VK_TRUE, UINT64_MAX);
+      }
+      Process(old, parity);
+    }
+    ++g_pair_id;
+    g_pairs[g_pair_id & 1] = Pair{};
+    g_pairs[g_pair_id & 1].id = g_pair_id;
+    g_pairs[g_pair_id & 1].processed = false;
+  }
+  const int parity = int(g_pair_id & 1);
+  Pair& pr = g_pairs[parity];
+  // Crosshair in pixels (NDC, +Y down); screen centre when there is none.
+  const float cxn = st.crosshair ? st.cx : 0.f, cyn = st.crosshair ? st.cy : 0.f;
+  const int px = std::clamp(int((cxn * 0.5f + 0.5f) * float(width)), 0, int(width) - 1);
+  const int py = std::clamp(int((cyn * 0.5f + 0.5f) * float(height)), 0, int(height) - 1);
+  Strip strip;
+  strip.x0 = std::clamp(px - kHalfTemplate - kMaxDisparity, 0, int(width) - 1);
+  const int x1 = std::clamp(px + kHalfTemplate, strip.x0 + 1, int(width));
+  strip.w = x1 - strip.x0;
+  strip.y0 = std::clamp(py - kStripH / 2, 0, std::max(0, int(height) - kStripH));
+  strip.h = std::min(kStripH, int(height));
+  strip.cx = px;
+  strip.img_w = int(width);
+  strip.format = format;
+  strip.slot = slot;
+  if (eye == 1) {
+    // Use the left eye's rect so the strips line up.
+    const Strip& l = pr.eye[0];
+    if (!l.valid) return;
+    strip.x0 = l.x0; strip.y0 = l.y0; strip.w = l.w; strip.h = l.h; strip.cx = l.cx;
+  }
+  VkBufferImageCopy c{};
+  c.bufferOffset = 0;
+  c.bufferRowLength = uint32_t(strip.w);
+  c.bufferImageHeight = uint32_t(strip.h);
+  c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  c.imageOffset = {strip.x0, strip.y0, 0};
+  c.imageExtent = {uint32_t(strip.w), uint32_t(strip.h), 1};
+  p.CmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_buf[parity][eye], 1, &c);
+  strip.valid = true;
+  pr.eye[eye] = strip;
+}
+}  // namespace depth
+
 void OnGuestOutputRefreshed(const rex::ui::vulkan::VulkanDevice* device, VkImage image,
-                            VkFormat /*format*/, VkImageLayout layout, VkPipelineStageFlags stage,
+                            VkFormat src_format, VkImageLayout layout, VkPipelineStageFlags stage,
                             VkAccessFlags access, uint32_t width, uint32_t height) {
   if (g_share_failed.load(std::memory_order_relaxed)) return;
   Producer& p = g_prod;
@@ -395,6 +645,21 @@ void OnGuestOutputRefreshed(const rex::ui::vulkan::VulkanDevice* device, VkImage
   blit.dstOffsets[1] = {int32_t(width), int32_t(height), 1};
   p.CmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.img[slot],
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+  // State of this frame: for the guest swap it is the queue front (popped
+  // right after the refresh); for the replayed right eye it is the state
+  // popped by the left eye's present.
+  const int present_eye = rex::graphics::g_stereo_present_eye.load(std::memory_order_relaxed);
+  RenderState st;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (present_eye == 1) {
+      st = g_host_state;
+    } else {
+      st = g_swap_queue.empty() ? g_tick_state : g_swap_queue.front();
+    }
+  }
+  st.eye = present_eye;
+  depth::Record(p, cb, image, src_format, width, height, present_eye, st, slot);
   // Guest output back to how the presenter expects it; shared image handed
   // to the external (VR) device.
   b[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -432,22 +697,6 @@ void OnGuestOutputRefreshed(const rex::ui::vulkan::VulkanDevice* device, VkImage
   }
   p.fence_pending[slot] = true;
   p.value = value;
-  // This frame's state: the swap queue front is the swap being processed now
-  // (OnHostSwap pops it right after the refresh).
-  // State of this frame: for the guest swap it is the queue front (popped
-  // right after the refresh); for the replayed right eye it is the state
-  // popped by the left eye's present.
-  const int present_eye = rex::graphics::g_stereo_present_eye.load(std::memory_order_relaxed);
-  RenderState st;
-  {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    if (present_eye == 1) {
-      st = g_host_state;
-    } else {
-      st = g_swap_queue.empty() ? g_tick_state : g_swap_queue.front();
-    }
-  }
-  st.eye = present_eye;
   std::lock_guard<std::mutex> lock(g_share_mutex);
   g_share_latest = {value, slot, st, width, height, p.generation};
   if (st.eye == 0 || st.eye == 1) g_share_eye[st.eye] = g_share_latest;
@@ -466,6 +715,14 @@ std::string g_eyeshot_pair_right;  // if set: after the left shot, take the next
 // Clip-space X offset for the eye being drawn (SDK per-draw hook). Moving the
 // eye by d along the camera's right axis maps to x_clip -= d * P00, with
 // P00 = 1 / tan(horizontal half-FOV).
+namespace depth {
+// Horizontal projection scale of the game camera: 1 / tan(horizontal half-FOV).
+float StereoP00() {
+  const float half_v = 0.5f * static_cast<float>(REXCVAR_GET(ge_vr_fov)) * 0.017453292519943295f;
+  return 1.0f / (std::tan(half_v) * (16.0f / 9.0f));
+}
+}  // namespace depth
+
 float StereoClipX(int eye) {
   if (eye < 0) return 0.0f;
   const float half_sep = static_cast<float>(0.5 * REXCVAR_GET(ge_vr_ipd_mm) * 0.001 *
@@ -1633,7 +1890,18 @@ class VrOutput {
           float dz = iz * q.w + iw * -q.z + ix * -q.y - iy * -q.x;
           const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
           dx /= len; dy /= len; dz /= len;
-          const float kDist = static_cast<float>(REXCVAR_GET(ge_vr_reticle_distance));
+          // Distance along the ray: the probe measures view-axis depth, and
+          // the ray (tx, ty, -1) has view-axis component 1/len.
+          float kDist = static_cast<float>(REXCVAR_GET(ge_vr_reticle_distance));
+          if (REXCVAR_GET(ge_vr_reticle_auto_depth)) {
+            const float z = depth::g_depth_m.load(std::memory_order_relaxed);
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+            if (z > 0.f && now_ms - depth::g_depth_time_ms.load(std::memory_order_relaxed) < 750) {
+              kDist = z * std::sqrt(tx * tx + ty * ty + 1.f);
+            }
+          }
           const XrVector3f& e0 = views[0].pose.position;
           const XrVector3f& e1 = views[1].pose.position;
           reticle_layer_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
@@ -1875,6 +2143,11 @@ void StartIfEnabled() {
   if (!started.compare_exchange_strong(expected, true)) return;
   rex::graphics::g_on_host_swap = &OnHostSwap;
   rex::graphics::g_stereo_clip_x_provider = &StereoClipX;
+  // Desktop testing without a headset: run the frame-sharing producer (and the
+  // depth probe in it) without waiting for a VR session.
+  if (REXCVAR_GET(ge_vr_replay_test) && rex::ui::vulkan::g_external_image_sharing_supported) {
+    rex::ui::vulkan::g_on_guest_output_refreshed = &OnGuestOutputRefreshed;
+  }
   std::thread([] {
     VrOutput out;
     out.Run();
