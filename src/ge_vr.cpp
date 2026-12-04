@@ -84,6 +84,12 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_fov, 0.0, "VR",
                       "a shot direction; 0 = read it from the game's camera (normally 60)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_aspect, 0.0, "VR",
                       "Override the aspect the game uses for the shot direction; 0 = from its camera");
+REXCVAR_DEFINE_BOOL(ge_vr_aim_smooth, true, "VR",
+                    "Smooth controller jitter in the aim (adaptive: strong when still, light when moving)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_aim_smooth_min_hz, 1.0, "VR",
+                      "Aim smoothing cutoff when the hand is still (Hz; lower = steadier, laggier)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_aim_smooth_beta, 0.15, "VR",
+                      "How fast smoothing relaxes with hand speed (Hz per deg/s; higher = less lag)");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
@@ -161,6 +167,59 @@ RenderState g_host_state;
 std::atomic<uint64_t> g_host_seq{0};
 std::atomic<bool> g_active{false};
 PadState g_pad;  // guarded by g_state_mutex
+// One Euro filter (Casiez et al.) for the aim ray: an adaptive low-pass whose
+// cutoff rises with angular speed, so jitter at rest is removed without
+// adding noticeable lag to fast movements.
+struct AimSmoother {
+  bool init = false;
+  float d[3] = {0, 0, -1};  // filtered direction
+  float p[3] = {0, 0, 0};   // filtered hand position
+  float raw[3] = {0, 0, -1}; // previous raw direction
+  float speed = 0;          // filtered angular speed, deg/s
+  std::chrono::steady_clock::time_point t;
+  static float Alpha(float hz, float dt) {
+    const float tau = 1.f / (6.2831853f * hz);
+    return 1.f / (1.f + tau / dt);
+  }
+  void Reset() { init = false; }
+  void Apply(float dir[3], float pos[3], bool have_pos, float min_hz, float beta) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!init) {
+      for (int i = 0; i < 3; ++i) { d[i] = raw[i] = dir[i]; p[i] = pos[i]; }
+      speed = 0;
+      t = now;
+      init = true;
+      return;
+    }
+    float dt = std::chrono::duration<float>(now - t).count();
+    t = now;
+    if (dt <= 0.f || dt > 0.25f) {  // stall or first frame after a gap: snap
+      for (int i = 0; i < 3; ++i) { d[i] = raw[i] = dir[i]; p[i] = pos[i]; }
+      speed = 0;
+      return;
+    }
+    // Angular speed of the raw ray between frames.
+    const float dot =
+        std::fmax(-1.f, std::fmin(1.f, dir[0] * raw[0] + dir[1] * raw[1] + dir[2] * raw[2]));
+    for (int i = 0; i < 3; ++i) raw[i] = dir[i];
+    const float raw_speed = std::acos(dot) * 57.29578f / dt;
+    const float as = Alpha(1.f, dt);
+    speed += as * (raw_speed - speed);
+    const float a = Alpha(min_hz + beta * speed, dt);
+    float len = 0;
+    for (int i = 0; i < 3; ++i) {
+      d[i] += a * (dir[i] - d[i]);
+      len += d[i] * d[i];
+    }
+    len = std::sqrt(len);
+    for (int i = 0; i < 3; ++i) d[i] /= (len > 1e-6f ? len : 1.f);
+    if (have_pos) {
+      for (int i = 0; i < 3; ++i) p[i] += a * (pos[i] - p[i]);
+    }
+    for (int i = 0; i < 3; ++i) { dir[i] = d[i]; if (have_pos) pos[i] = p[i]; }
+  }
+};
+
 struct HandAim {
   float yaw = 0, pitch = 0;
   bool valid = false;
@@ -2087,18 +2146,27 @@ class VrOutput {
             (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
           // Aim ray = the pose's -Z axis.
           const XrQuaternionf& q = loc.pose.orientation;
-          const float fx = -(2.f * (q.x * q.z + q.w * q.y));
-          const float fy = -(2.f * (q.y * q.z - q.w * q.x));
-          const float fz = -(1.f - 2.f * (q.x * q.x + q.y * q.y));
+          float dir[3] = {-(2.f * (q.x * q.z + q.w * q.y)), -(2.f * (q.y * q.z - q.w * q.x)),
+                          -(1.f - 2.f * (q.x * q.x + q.y * q.y))};
+          const bool pos_ok = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+          float pos[3] = {loc.pose.position.x, loc.pose.position.y, loc.pose.position.z};
+          if (REXCVAR_GET(ge_vr_aim_smooth)) {
+            aim_smoother_.Apply(dir, pos, pos_ok,
+                                static_cast<float>(REXCVAR_GET(ge_vr_aim_smooth_min_hz)),
+                                static_cast<float>(REXCVAR_GET(ge_vr_aim_smooth_beta)));
+          } else {
+            aim_smoother_.Reset();
+          }
+          const float fx = dir[0], fy = dir[1], fz = dir[2];
           constexpr float kRad2Deg = 57.29577951308232f;
           ha.yaw = std::atan2(-fx, -fz) * kRad2Deg;
           ha.pitch = std::asin(std::fmax(-1.f, std::fmin(1.f, fy))) * kRad2Deg;
           ha.valid = true;
           ha.dx = fx; ha.dy = fy; ha.dz = fz;
           if ((loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && views_ok) {
-            ha.hx = loc.pose.position.x;
-            ha.hy = loc.pose.position.y;
-            ha.hz = loc.pose.position.z;
+            ha.hx = pos[0];
+            ha.hy = pos[1];
+            ha.hz = pos[2];
             ha.ex = 0.5f * (views[0].pose.position.x + views[1].pose.position.x);
             ha.ey = 0.5f * (views[0].pose.position.y + views[1].pose.position.y);
             ha.ez = 0.5f * (views[0].pose.position.z + views[1].pose.position.z);
@@ -2323,6 +2391,7 @@ class VrOutput {
   uint64_t eye_value_[2] = {0, 0};
   bool stereo_ready_ = false;
   XrCompositionLayerQuad reticle_layer_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  AimSmoother aim_smoother_;
   std::string runtime_name_;
   PFN_xrGetVulkanGraphicsRequirements2KHR xrGetVulkanGraphicsRequirements2KHR_ = nullptr;
   PFN_xrCreateVulkanInstanceKHR xrCreateVulkanInstanceKHR_ = nullptr;
