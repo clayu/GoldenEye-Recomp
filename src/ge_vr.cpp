@@ -23,6 +23,14 @@
 #include <dlfcn.h>
 #include <thread>
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+// TrueType rasterizer for the message panel (ImGui's copy, compiled static here).
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "imstb_truetype.h"
 
 // The SDK's Vulkan setup header first, so every Vulkan include in this file
 // sees the same configuration (no prototypes, beta extensions, ...).
@@ -74,6 +82,8 @@ REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
+REXCVAR_DEFINE_BOOL(ge_vr_msg_panel, true, "VR",
+                    "Show the text of ./ge_msg on a panel above the left controller (hidden when empty)");
 REXCVAR_DEFINE_BOOL(ge_vr_reticle, true, "VR", "Show a reticle where the gun is aimed");
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_size, 1.0, "VR", "Reticle size in degrees");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_parallax, true, "VR",
@@ -1589,22 +1599,194 @@ class VrOutput {
         p[3] = uint8_t(255 * a);
       }
     }
-    // Temporarily stage the reticle, copy it, then mark the main image as
-    // needing a fresh upload.
+    return UploadPixels(reticle_, kSize, kSize, px);
+  }
+
+  // Upload a premultiplied RGBA image into a swapchain through the main
+  // staging buffer, then mark the guest image as needing a fresh upload.
+  bool UploadPixels(Swapchain& sc, uint32_t w, uint32_t h, const std::vector<uint8_t>& px) {
     const VkDeviceSize size = px.size();
     if (!EnsureStaging(size)) return false;
     std::memcpy(staging_ptr_, px.data(), size);
-    rex::ui::RawImage saved_dims = {};
-    std::swap(saved_dims.width, image_.width);
-    std::swap(saved_dims.height, image_.height);
-    image_.width = kSize;
-    image_.height = kSize;
-    const bool ok = CopyStagingToSwapchain(reticle_);
-    image_.width = saved_dims.width;
-    image_.height = saved_dims.height;
+    const uint32_t saved_w = image_.width, saved_h = image_.height;
+    image_.width = w;
+    image_.height = h;
+    const bool ok = CopyStagingToSwapchain(sc);
+    image_.width = saved_w;
+    image_.height = saved_h;
     uploaded_seq_ = ~0ull;  // force the next guest frame into staging again
     have_image_ = false;
     return ok;
+  }
+
+  // Message panel: ./ge_msg is polled about twice a second; when it changes,
+  // its text is word-wrapped and drawn into the panel image.
+  static constexpr uint32_t kMsgW = 1024, kMsgH = 512;
+  bool msg_font_tried_ = false;
+  std::vector<uint8_t> msg_font_data_;
+  stbtt_fontinfo msg_font_{};
+  std::filesystem::file_time_type msg_mtime_{};
+  std::string msg_text_;
+  bool msg_visible_ = false;
+  bool msg_dirty_ = false;
+  int msg_poll_ = 0;
+  Swapchain msg_;
+  XrCompositionLayerQuad msg_layer_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+
+  bool LoadMsgFont() {
+    if (msg_font_tried_) return !msg_font_data_.empty();
+    msg_font_tried_ = true;
+    for (const char* f : {"/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+                          "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+                          "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                          "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf"}) {
+      std::ifstream in(f, std::ios::binary);
+      if (!in) continue;
+      msg_font_data_.assign(std::istreambuf_iterator<char>(in), {});
+      if (stbtt_InitFont(&msg_font_, msg_font_data_.data(),
+                         stbtt_GetFontOffsetForIndex(msg_font_data_.data(), 0))) {
+        REXLOG_INFO("GEVR: message panel font {}", f);
+        return true;
+      }
+      msg_font_data_.clear();
+    }
+    REXLOG_WARN("GEVR: no monospace font found; message panel disabled");
+    return false;
+  }
+
+  void PollMsgFile() {
+    if (++msg_poll_ % 36) return;
+    std::error_code ec;
+    const auto mt = std::filesystem::last_write_time("ge_msg", ec);
+    if (ec) {
+      if (msg_visible_ || !msg_text_.empty()) msg_dirty_ = true;
+      msg_text_.clear();
+      return;
+    }
+    if (mt == msg_mtime_ && !msg_text_.empty()) return;
+    msg_mtime_ = mt;
+    std::ifstream in("ge_msg", std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string t = ss.str();
+    while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
+    if (t != msg_text_) {
+      msg_text_ = std::move(t);
+      msg_dirty_ = true;
+    }
+  }
+
+  // Draw msg_text_ into an RGBA image: dark translucent card, orange border,
+  // white monospace text, wrapped at word boundaries.
+  bool RenderMsg() {
+    if (!LoadMsgFont()) return false;
+    std::vector<uint8_t> px(kMsgW * kMsgH * 4, 0);
+    constexpr int kBorder = 6, kPad = 22;
+    for (uint32_t y = 0; y < kMsgH; ++y) {
+      for (uint32_t x = 0; x < kMsgW; ++x) {
+        uint8_t* p = &px[(y * kMsgW + x) * 4];
+        const bool edge = x < kBorder || y < kBorder || x >= kMsgW - kBorder || y >= kMsgH - kBorder;
+        if (edge) {
+          p[0] = 255; p[1] = 140; p[2] = 0; p[3] = 255;  // orange
+        } else {
+          p[0] = p[1] = p[2] = 0; p[3] = 215;            // black, mostly opaque
+        }
+      }
+    }
+    const float px_h = 30.f;
+    const float scale = stbtt_ScaleForPixelHeight(&msg_font_, px_h);
+    int asc = 0, desc = 0, gap = 0, adv = 0, lsb = 0;
+    stbtt_GetFontVMetrics(&msg_font_, &asc, &desc, &gap);
+    stbtt_GetCodepointHMetrics(&msg_font_, 'M', &adv, &lsb);
+    const float advance = adv * scale;
+    const int line_h = int((asc - desc + gap) * scale + 2.f);
+    const int cols = int((kMsgW - 2 * kPad) / advance);
+    const int rows = (kMsgH - 2 * kPad) / line_h;
+
+    // Word wrap (ASCII; other bytes become '?').
+    std::vector<std::string> lines;
+    std::string para;
+    std::istringstream all(msg_text_);
+    while (std::getline(all, para)) {
+      if (!para.empty() && para.back() == '\r') para.pop_back();
+      for (char& c : para) {
+        if (c == '\t') c = ' ';
+        if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) > 126) c = '?';
+      }
+      if (para.empty()) lines.emplace_back();
+      while (!para.empty()) {
+        if (int(para.size()) <= cols) {
+          lines.push_back(para);
+          break;
+        }
+        size_t cut = para.rfind(' ', cols);
+        if (cut == std::string::npos || cut == 0) cut = cols;
+        lines.push_back(para.substr(0, cut));
+        para.erase(0, cut);
+        while (!para.empty() && para.front() == ' ') para.erase(0, 1);
+      }
+    }
+    if (int(lines.size()) > rows) {
+      lines.resize(rows);
+      lines.back() = lines.back().substr(0, std::max(0, cols - 3)) + "...";
+    }
+
+    std::vector<uint8_t> glyph;
+    for (size_t li = 0; li < lines.size(); ++li) {
+      const int base_y = kPad + int(li) * line_h + int(asc * scale);
+      for (size_t ci = 0; ci < lines[li].size(); ++ci) {
+        const int cp = lines[li][ci];
+        if (cp == ' ') continue;
+        int x0, y0, x1, y1;
+        stbtt_GetCodepointBitmapBox(&msg_font_, cp, scale, scale, &x0, &y0, &x1, &y1);
+        const int gw = x1 - x0, gh = y1 - y0;
+        if (gw <= 0 || gh <= 0) continue;
+        glyph.assign(size_t(gw) * gh, 0);
+        stbtt_MakeCodepointBitmap(&msg_font_, glyph.data(), gw, gh, gw, scale, scale, cp);
+        const int ox = kPad + int(ci * advance) + x0, oy = base_y + y0;
+        for (int gy = 0; gy < gh; ++gy) {
+          for (int gx = 0; gx < gw; ++gx) {
+            const int X = ox + gx, Y = oy + gy;
+            if (X < kBorder || Y < kBorder || X >= int(kMsgW) - kBorder || Y >= int(kMsgH) - kBorder)
+              continue;
+            const float a = glyph[size_t(gy) * gw + gx] / 255.f;
+            if (a <= 0.f) continue;
+            uint8_t* p = &px[(size_t(Y) * kMsgW + X) * 4];
+            // Premultiplied "over": white text onto the card.
+            for (int k = 0; k < 3; ++k) p[k] = uint8_t(255.f * a + p[k] * (1.f - a));
+            p[3] = uint8_t(255.f * a + p[3] * (1.f - a));
+          }
+        }
+      }
+    }
+    if (!EnsureSwapchain(msg_, kMsgW, kMsgH)) return false;
+    return UploadPixels(msg_, kMsgW, kMsgH, px);
+  }
+
+  // Adds the panel layer (above the left controller, tilted toward the eyes).
+  void AddMsgLayer(std::vector<XrCompositionLayerBaseHeader*>& layers) {
+    if (!REXCVAR_GET(ge_vr_msg_panel) || !actions_ready_ || hand_space_[0] == XR_NULL_HANDLE) {
+      return;
+    }
+    PollMsgFile();
+    if (msg_dirty_) {
+      msg_dirty_ = false;
+      msg_visible_ = !msg_text_.empty() && RenderMsg();
+    }
+    if (!msg_visible_) return;
+    msg_layer_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    msg_layer_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    msg_layer_.space = hand_space_[0];
+    msg_layer_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    msg_layer_.subImage.swapchain = msg_.handle;
+    msg_layer_.subImage.imageRect = {{0, 0}, {int32_t(kMsgW), int32_t(kMsgH)}};
+    // Aim space: -Z along the controller, +Y up. Tilt the card back 50
+    // degrees about X so it faces up and toward the user.
+    const float a = -50.f * 0.017453292519943295f;
+    msg_layer_.pose.orientation = {std::sin(0.5f * a), 0.f, 0.f, std::cos(0.5f * a)};
+    msg_layer_.pose.position = {0.f, 0.09f, -0.06f};
+    msg_layer_.size = {0.26f, 0.13f};
+    layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&msg_layer_));
   }
 
   // Copy the staging buffer (the current image) into a newly acquired
@@ -1992,6 +2174,7 @@ class VrOutput {
         }
       }
       if (fs.shouldRender && have_image_) last_layer_immersive_ = immersive;
+      if (fs.shouldRender) AddMsgLayer(layers);
       XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
       fei.displayTime = fs.predictedDisplayTime;
       fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;

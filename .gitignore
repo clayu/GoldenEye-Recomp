@@ -40,3 +40,4 @@ ge.toml
 Thumbs.db
 .DS_Store
 /ge_ctl
+ge_msg
