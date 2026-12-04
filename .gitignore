@@ -39,3 +39,4 @@ ge.toml
 *.user
 Thumbs.db
 .DS_Store
+/ge_ctl

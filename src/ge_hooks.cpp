@@ -10,6 +10,7 @@
 // and the recompiled source function then returns.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 
@@ -22,9 +23,11 @@
 #include <rex/system/xmemory.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/ui/presenter.h>
 #include <rex/system/xthread.h>
 #include <rex/system/kernel_state.h>
 #include <cstdio>
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -33,6 +36,9 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>  // ShellExecuteW (WIN32_LEAN_AND_MEAN excludes it)
+#else
+#include <unistd.h>
+#endif
 #include <string>
 
 namespace ge {
@@ -42,6 +48,22 @@ namespace ge {
 // the current process down. Launching a second instance of a running exe is fine
 // on Windows -- the image file is opened share-read.
 void LaunchSelfDetached() {
+#ifndef _WIN32
+  // Linux: re-exec ourselves from a detached child (double fork so the new
+  // instance is not a child of the process that is about to exit).
+  char exe[4096];
+  ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (len <= 0) return;
+  exe[len] = 0;
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (fork() == 0) {
+      setsid();
+      execl(exe, exe, static_cast<char*>(nullptr));
+    }
+    _exit(0);
+  }
+#else
   wchar_t exe_path[MAX_PATH];
   DWORD n = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
   if (n == 0 || n >= MAX_PATH) {
@@ -53,8 +75,31 @@ void LaunchSelfDetached() {
   std::wstring workdir = (slash == std::wstring::npos) ? std::wstring() : full.substr(0, slash);
   ShellExecuteW(nullptr, L"open", exe_path, nullptr,
                 workdir.empty() ? nullptr : workdir.c_str(), SW_SHOWNORMAL);
+#endif
 }
 }  // namespace ge
+
+namespace {
+// End of the committed, readable host memory region containing `p` (used by the
+// diagnostic guest stack walks so they never read past mapped memory).
+bool ge_readable_region_end(uint8_t* p, uint8_t** end) {
+#ifdef _WIN32
+  MEMORY_BASIC_INFORMATION mbi;
+  if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT ||
+      (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                      PAGE_EXECUTE_READWRITE)) == 0) {
+    return false;
+  }
+  *end = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+  return true;
+#else
+  // Linux: diagnostics-only stack walk is skipped (no cheap committed-range query).
+  (void)p;
+  (void)end;
+  return false;
+#endif
+}
+}  // namespace
 
 // Probe to read CommandProcessor's protected ring read pointer (legal: a
 // derived class may touch protected base members; we only reinterpret an
@@ -258,12 +303,8 @@ void ge_watchdog_thread() {
               uint32_t sp = c->r1.u32;
               if (sp >= 0x10000u && sp < 0xC0000000u) {
                 uint8_t* hsp = base + sp;
-                MEMORY_BASIC_INFORMATION mbi;
-                if (VirtualQuery(hsp, &mbi, sizeof(mbi)) == sizeof(mbi) &&
-                    mbi.State == MEM_COMMIT &&
-                    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0) {
-                  uint8_t* rend = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+                uint8_t* rend = nullptr;
+                if (ge_readable_region_end(hsp, &rend)) {
                   uint8_t* send = hsp + 0x2400u;
                   if (send > rend) send = rend;  // never read past the committed page
                   char sbuf[500];
@@ -351,10 +392,8 @@ void ge_watchdog_thread() {
                   int fo = std::snprintf(fb, sizeof(fb), "lr=%x | ", pc);
                   if (sp >= 0x10000u && sp < 0xC0000000u) {
                     uint8_t* hsp = base + sp;
-                    MEMORY_BASIC_INFORMATION mbi;
-                    if (VirtualQuery(hsp, &mbi, sizeof(mbi)) == sizeof(mbi) &&
-                        mbi.State == MEM_COMMIT) {
-                      uint8_t* rend = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+                    uint8_t* rend = nullptr;
+                    if (ge_readable_region_end(hsp, &rend)) {
                       uint8_t* send = hsp + 0x2800u;
                       if (send > rend) send = rend;
                       for (uint8_t* pp = hsp; pp + 4 <= send && fo < 580; pp += 4) {
@@ -711,6 +750,15 @@ std::atomic<bool> g_mouselook_suppressed{false};  // set true while the pause me
 // act on the game/menu -- the menu only listens for the capture.
 std::atomic<bool> g_rebind_capturing{false};
 
+#ifndef _WIN32
+// Linux: no raw-mouse capture yet (input comes from the pad / VR controllers).
+// The window is treated as always focused so pad input is never swallowed.
+bool ge_mouselook_on() { return false; }
+bool ge_game_has_focus() { return true; }
+bool ge_mouse_active() { return false; }
+void ge_update_mouse_capture() {}
+void ge_mouse_thread() {}
+#else
 // Cursor-capture state (touched from the mouse thread + SetMouselookSuppressed).
 HWND g_game_hwnd = nullptr;
 HCURSOR g_arrow_cursor = nullptr;
@@ -842,6 +890,7 @@ void ge_mouse_thread() {
     DispatchMessageW(&m);
   }
 }
+#endif  // _WIN32
 
 void ge_start_mouse_once() {
   static std::atomic<bool> started{false};
@@ -1133,9 +1182,13 @@ bool ge_key_down(const char* name) {
     while (!one.empty() && (one.back() == ' ' || one.back() == '\t')) one.pop_back();
     if (!one.empty()) {
       rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(one);
+#ifdef _WIN32
       if (vk != rex::ui::VirtualKey::kNone &&
           (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0)
         return true;
+#else
+      (void)vk;  // keyboard polling is Windows-only for now
+#endif
     }
     if (comma == std::string::npos) break;
     start = comma + 1;
@@ -1181,7 +1234,80 @@ REXCVAR_DEFINE_STRING(ge_key_look_right, "", "Input/Keybinds", "Look right (righ
 void ge_mouse_camera(uint8_t* base);  // defined above
 void ge_apply_ce_data_patches(uint8_t* base);  // ge_ce_patches.cpp
 
+// ===========================================================================
+// Dev control file (bring-up tooling). A background thread polls ./ge_ctl in
+// the working directory; each line is a command, and the file is deleted after
+// it is read:
+//   set <cvar> <value>   change a setting live (hot-reloadable GPU cvars etc.)
+//   shot <file.ppm>      write the current guest output image (no host UI)
+// Results go to the log with a GECTL prefix.
+// ===========================================================================
+namespace {
+void ge_ctl_shot(const std::string& path) {
+  auto* ks = rex::system::kernel_state();
+  auto* rt = ks ? ks->emulator() : nullptr;
+  auto* gs = rt ? static_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system()) : nullptr;
+  auto* pr = gs ? gs->presenter() : nullptr;
+  rex::ui::RawImage img;
+  if (!pr || !pr->CaptureGuestOutput(img) || !img.width || !img.height) {
+    REXKRNL_INFO("GECTL shot FAILED ({})", path);
+    return;
+  }
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) {
+    REXKRNL_INFO("GECTL shot cannot open {}", path);
+    return;
+  }
+  std::fprintf(f, "P6\n%u %u\n255\n", img.width, img.height);
+  for (uint32_t y = 0; y < img.height; ++y) {
+    const uint8_t* row = img.data.data() + y * img.stride;
+    for (uint32_t x = 0; x < img.width; ++x) std::fwrite(row + x * 4, 1, 3, f);
+  }
+  std::fclose(f);
+  REXKRNL_INFO("GECTL shot {}x{} -> {}", img.width, img.height, path);
+}
+
+void ge_ctl_thread() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    FILE* f = std::fopen("ge_ctl", "rb");
+    if (!f) continue;
+    std::string text;
+    char buf[512];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+    std::fclose(f);
+    std::remove("ge_ctl");
+    size_t pos = 0;
+    while (pos < text.size()) {
+      size_t nl = text.find('\n', pos);
+      std::string line = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+      pos = (nl == std::string::npos) ? text.size() : nl + 1;
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      if (line.rfind("set ", 0) == 0) {
+        // "set <name>" with no value sets it to the empty string.
+        size_t sp = line.find(' ', 4);
+        std::string name = line.substr(4, sp == std::string::npos ? std::string::npos : sp - 4);
+        std::string value = sp == std::string::npos ? std::string() : line.substr(sp + 1);
+        bool ok = rex::cvar::SetFlagByName(name, value);
+        REXKRNL_INFO("GECTL set {}={} -> {} (now {})", name, value, ok ? "ok" : "FAILED",
+                     rex::cvar::GetFlagByName(name));
+      } else if (line.rfind("shot ", 0) == 0) {
+        ge_ctl_shot(line.substr(5));
+      }
+    }
+  }
+}
+
+void ge_start_ctl_once() {
+  static std::atomic<bool> started{false};
+  bool expected = false;
+  if (started.compare_exchange_strong(expected, true)) std::thread(ge_ctl_thread).detach();
+}
+}  // namespace
+
 void ge_inject_keyboard(PPCRegister& /*r11*/) {
+  ge_start_ctl_once();
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
 
   // Apply BeanTools community DATA bug-fixes once, before any level loads its
@@ -1212,7 +1338,9 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   // raw-mouse thread only accumulates deltas while the game is focused and the
   // cursor is captured, so this is a no-op in menus / when unfocused.
   ge_start_mouse_once();
+#ifdef _WIN32
   if (REXCVAR_GET(ge_mouselook_enable)) ge_mouse_camera(base);
+#endif  // no mouse-delta source on Linux yet; keep the controller's camera untouched
 
   if (!REXCVAR_GET(ge_keyboard_enable) || !ge_input_active()) return;
 

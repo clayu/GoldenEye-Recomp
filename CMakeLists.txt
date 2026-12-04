@@ -39,3 +39,16 @@ endif()
 set_target_properties(ge PROPERTIES OUTPUT_NAME "GoldenEye")
 
 rexglue_setup_target(ge)
+
+# When building against the SDK source tree (REXSDK_DIR), ImGui's headers and
+# the generated version header are not exported by the SDK targets, so add them here.
+if(REXSDK_DIR)
+    target_include_directories(ge PRIVATE
+        "${REXSDK_DIR}/thirdparty/imgui"
+        "${CMAKE_CURRENT_BINARY_DIR}/rexglue-sdk/include")  # generated rex/version.h
+    if(UNIX)
+        # The source-tree SDK writes its shared libraries to its own out/ folder.
+        set_target_properties(ge PROPERTIES
+            INSTALL_RPATH "$ORIGIN;${REXSDK_DIR}/out/linux-amd64")
+    endif()
+endif()
