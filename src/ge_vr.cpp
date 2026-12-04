@@ -84,6 +84,13 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
 REXCVAR_DEFINE_BOOL(ge_vr_msg_panel, true, "VR",
                     "Show the text of ./ge_msg on a panel above the left controller (hidden when empty)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_y, -0.10, "VR",
+                      "Message panel height relative to the left controller, metres (negative = below)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_z, 0.0, "VR",
+                      "Message panel offset along the controller, metres (negative = forward)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_tilt, -40.0, "VR",
+                      "Message panel tilt in degrees (negative faces it up toward the eyes)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_width, 0.26, "VR", "Message panel width in metres");
 REXCVAR_DEFINE_BOOL(ge_vr_reticle, true, "VR", "Show a reticle where the gun is aimed");
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_size, 1.0, "VR", "Reticle size in degrees");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_parallax, true, "VR",
@@ -1780,12 +1787,14 @@ class VrOutput {
     msg_layer_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     msg_layer_.subImage.swapchain = msg_.handle;
     msg_layer_.subImage.imageRect = {{0, 0}, {int32_t(kMsgW), int32_t(kMsgH)}};
-    // Aim space: -Z along the controller, +Y up. Tilt the card back 50
-    // degrees about X so it faces up and toward the user.
-    const float a = -50.f * 0.017453292519943295f;
+    // Aim space: -Z along the controller, +Y up. By default the card hangs
+    // below the controller, tilted about X so it faces up toward the eyes.
+    const float a = static_cast<float>(REXCVAR_GET(ge_vr_msg_tilt)) * 0.017453292519943295f;
     msg_layer_.pose.orientation = {std::sin(0.5f * a), 0.f, 0.f, std::cos(0.5f * a)};
-    msg_layer_.pose.position = {0.f, 0.09f, -0.06f};
-    msg_layer_.size = {0.26f, 0.13f};
+    msg_layer_.pose.position = {0.f, static_cast<float>(REXCVAR_GET(ge_vr_msg_y)),
+                                static_cast<float>(REXCVAR_GET(ge_vr_msg_z))};
+    const float w = static_cast<float>(REXCVAR_GET(ge_vr_msg_width));
+    msg_layer_.size = {w, w * float(kMsgH) / float(kMsgW)};
     layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&msg_layer_));
   }
 
