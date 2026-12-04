@@ -59,6 +59,8 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_vertical_offset, 0.0, "VR",
 REXCVAR_DEFINE_INT32(ge_vr_capture_delay_ms, 6, "VR",
                      "Wait this long after a guest frame is displayed before capturing it, so the "
                      "presenter has finished writing it");
+REXCVAR_DEFINE_BOOL(ge_vr_replay_test, false, "VR/Debug",
+                    "Run stereo frame replay without head-tracked play (performance testing)");
 REXCVAR_DEFINE_BOOL(ge_vr_stereo, true, "VR",
                     "Render the 3D view once per eye each tick (true stereo)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_ipd_mm, 64.0, "VR", "Eye separation (IPD) in millimetres");
@@ -1871,8 +1873,11 @@ void SetTickCrosshair(bool valid, float x, float y) {
 }
 
 void SetStereoReplay(bool immersive) {
-  rex::graphics::g_stereo_replay_enabled.store(immersive && REXCVAR_GET(ge_vr_stereo),
-                                               std::memory_order_relaxed);
+  // ge_vr_replay_test: replay even without head-tracked play (desktop
+  // measurements of the replay cost; the desktop window shows the right eye).
+  rex::graphics::g_stereo_replay_enabled.store(
+      (immersive || REXCVAR_GET(ge_vr_replay_test)) && REXCVAR_GET(ge_vr_stereo),
+      std::memory_order_relaxed);
 }
 
 
