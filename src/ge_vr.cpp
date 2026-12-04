@@ -1002,14 +1002,27 @@ class VrOutput {
  private:
   // ---------------------------------------------------------------- OpenXR --
   bool InitXr() {
-    const char* exts[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    // XR_EXT_user_presence (if offered) tells us when the headset is put back
+    // on, so a session the runtime left unfocused after sleep can be rebuilt.
+    {
+      uint32_t n = 0;
+      xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr);
+      std::vector<XrExtensionProperties> props(n, {XR_TYPE_EXTENSION_PROPERTIES});
+      xrEnumerateInstanceExtensionProperties(nullptr, n, &n, props.data());
+      for (const auto& e : props) {
+        if (std::strcmp(e.extensionName, XR_EXT_USER_PRESENCE_EXTENSION_NAME) == 0) {
+          has_presence_ext_ = true;
+        }
+      }
+    }
+    const char* exts[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME, XR_EXT_USER_PRESENCE_EXTENSION_NAME};
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(ici.applicationInfo.applicationName, "GoldenEye Recomp VR",
                  XR_MAX_APPLICATION_NAME_SIZE - 1);
     ici.applicationInfo.applicationVersion = 1;
     std::strncpy(ici.applicationInfo.engineName, "rexglue", XR_MAX_ENGINE_NAME_SIZE - 1);
     ici.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    ici.enabledExtensionCount = 1;
+    ici.enabledExtensionCount = has_presence_ext_ ? 2 : 1;
     ici.enabledExtensionNames = exts;
     XR_CHECK(xrCreateInstance(&ici, &instance_));
 
@@ -2066,6 +2079,7 @@ class VrOutput {
         auto* sc = reinterpret_cast<XrEventDataSessionStateChanged*>(&ev);
         state_ = sc->state;
         const XrSessionState st = sc->state;
+        if (st == XR_SESSION_STATE_FOCUSED) had_focus_ = true;
         REXLOG_INFO("GEVR: session state {}", static_cast<int>(st));
         if (st == XR_SESSION_STATE_READY) {
           XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
@@ -2077,6 +2091,11 @@ class VrOutput {
         } else if (st == XR_SESSION_STATE_EXITING || st == XR_SESSION_STATE_LOSS_PENDING) {
           exit = true;
         }
+      } else if (ev.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) {
+        const bool present =
+            reinterpret_cast<XrEventDataUserPresenceChangedEXT*>(&ev)->isUserPresent == XR_TRUE;
+        REXLOG_INFO("GEVR: headset {}", present ? "put on" : "taken off");
+        presence_since_ms_.store(present ? NowMs() : 0, std::memory_order_relaxed);
       } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
         exit = true;
       }
@@ -2087,6 +2106,21 @@ class VrOutput {
   void Loop() {
     event_thread_ = std::thread([this] { EventLoop(); });
     while (!exit_.load(std::memory_order_relaxed)) {
+      // After the headset sleeps, WiVRn can leave this session synchronized
+      // (frozen image in the headset) even once it is worn again. If the
+      // headset has been back on for a few seconds and we still aren't
+      // visible, rebuild the session; the supervisor makes a fresh one.
+      {
+        const int64_t since = presence_since_ms_.load(std::memory_order_relaxed);
+        const XrSessionState st = state_.load(std::memory_order_relaxed);
+        if (had_focus_ && since && NowMs() - since > 3000 && st != XR_SESSION_STATE_VISIBLE &&
+            st != XR_SESSION_STATE_FOCUSED) {
+          REXLOG_INFO("GEVR: headset is back on but the session stayed in state {}; rebuilding",
+                      static_cast<int>(st));
+          exit_ = true;
+          break;
+        }
+      }
       if (!running_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         continue;
@@ -2380,6 +2414,14 @@ class VrOutput {
   XrSession session_ = XR_NULL_HANDLE;
   XrSpace local_space_ = XR_NULL_HANDLE;
   std::atomic<XrSessionState> state_{XR_SESSION_STATE_UNKNOWN};
+  bool has_presence_ext_ = false;
+  std::atomic<bool> had_focus_{false};
+  std::atomic<int64_t> presence_since_ms_{0};  // when the headset was put on; 0 = off/unknown
+  static int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
   std::atomic<bool> running_{false};
   std::atomic<bool> exit_{false};
   std::thread event_thread_;
