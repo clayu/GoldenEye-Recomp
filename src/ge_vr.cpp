@@ -1386,15 +1386,20 @@ class VrOutput {
     p.ly = axis(mv.y);
     p.rx = axis(tn.x);
     p.ry = 0;  // pitch comes from the head
-    p.rt = trig(GetFloat(a_fire_));
+    // Layout chosen by the player (2026-12-04). Pad meanings in this game:
+    // A = use/doors, X = reload, Y = next weapon, RB = graphics quality.
+    //   Quest A -> pad A (doors)       Quest B -> pad X (reload)
+    //   Quest X -> pad Y (weapon)      Quest Y -> pad Y for now (items: TBD)
+    //   right trigger or right grip -> RT (fire)
+    //   left grip -> RB (graphics quality toggle)
+    p.rt = trig(std::fmax(GetFloat(a_fire_), GetFloat(a_grip_r_)));
     p.lt = trig(GetFloat(a_aim_));
     uint16_t b = 0;
-    if (GetBool(a_a_)) b |= 0x1000;      // A
-    if (GetBool(a_b_)) b |= 0x2000;      // B
-    if (GetBool(a_x_)) b |= 0x4000;      // X
-    if (GetBool(a_y_)) b |= 0x8000;      // Y
-    if (GetFloat(a_grip_l_) > 0.5f) b |= 0x0100;  // LB
-    if (GetFloat(a_grip_r_) > 0.5f) b |= 0x0200;  // RB
+    if (GetBool(a_a_)) b |= 0x1000;                // pad A
+    if (GetBool(a_b_)) b |= 0x4000;                // pad X
+    if (GetBool(a_x_)) b |= 0x8000;                // pad Y
+    if (GetBool(a_y_)) b |= 0x8000;                // pad Y (items: TBD)
+    if (GetFloat(a_grip_l_) > 0.5f) b |= 0x0200;   // pad RB
     // Start (watch) is the left stick click: the left menu button opens the
     // runtime's own menu on Quest, which takes input focus away from the game.
     if (GetBool(a_click_l_)) b |= 0x0010;  // Start
