@@ -345,3 +345,10 @@ name = "ge_vr_skip_anim_tick"
 registers = []
 after_instruction = false
 jump_address_on_true = 0x82188D68
+# VR stereo: the frame render rebuilds the camera matrix in sub_82188B48 (call
+# at 0x82188D94). Shift the eye position right after it, per render pass.
+[[midasm_hook]]
+address = 0x82188D94
+name = "ge_vr_after_camera"
+registers = []
+after_instruction = true

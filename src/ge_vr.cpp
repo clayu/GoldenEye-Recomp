@@ -60,8 +60,8 @@ REXCVAR_DEFINE_INT32(ge_vr_capture_delay_ms, 6, "VR",
 REXCVAR_DEFINE_BOOL(ge_vr_stereo, true, "VR",
                     "Render the 3D view once per eye each tick (true stereo)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_ipd_mm, 64.0, "VR", "Eye separation (IPD) in millimetres");
-REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 0.0, "VR",
-                      "Game units per metre for the eye separation (0 = no separation yet)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 100.0, "VR",
+                      "Game units per metre, for the eye separation (larger = stronger depth)");
 REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
                     "Aim the gun with the right controller instead of the view centre");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");

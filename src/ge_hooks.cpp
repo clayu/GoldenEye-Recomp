@@ -1309,7 +1309,7 @@ void ge_ctl_memory(const std::string& line) {
   uint8_t* base = ks->memory()->virtual_membase();
   char cmd[16] = {};
   unsigned a = 0, b = 0;
-  float v = 0, tol = 0;
+  float v = 0, tol = 0, v2 = 0;
   if (std::sscanf(line.c_str(), "%15s", cmd) != 1) return;
   const std::string c = cmd;
   const uint32_t player = ge_ctl_player(base);
@@ -1340,6 +1340,23 @@ void ge_ctl_memory(const std::string& line) {
       }
     }
     REXKRNL_INFO("GECTL scanp {}+-{} in [{:X},{:X}):{}", v, tol, a, b, out);
+  } else if (c == "findxz" && std::sscanf(line.c_str(), "%*s %f %f %f", &v, &tol, &v2) == 3) {
+    // findxz <x> <z> <tolerance>: guest addresses where float[a] ~ x and
+    // float[a+8] ~ z (an x,y,z triple), in the heap and the image data.
+    std::string out;
+    int hits = 0;
+    const std::pair<uint32_t, uint32_t> ranges[] = {{0x40000000u, 0x50000000u},
+                                                     {0x82000000u, 0x84000000u}};
+    for (const auto& r : ranges) {
+      for (uint32_t ga = r.first; ga < r.second && hits < 60; ga += 4) {
+        // Written as "not close" so NaNs (which compare false) are rejected.
+        if (!(std::fabs(LDF32(base, ga) - v) <= v2)) continue;
+        if (!(std::fabs(LDF32(base, ga + 8) - tol) <= v2)) continue;
+        out += fmt::format(" {:08X}(y={:g})", ga, LDF32(base, ga + 4));
+        ++hits;
+      }
+    }
+    REXKRNL_INFO("GECTL findxz x={} z={} tol={}:{}", v, tol, v2, out);
   } else if (c == "pokep" && player && std::sscanf(line.c_str(), "%*s %x %f", &a, &v) == 2) {
     STF32(base, player + a, v);
     REXKRNL_INFO("GECTL pokep +{:X}={:g}", a, v);
@@ -1545,9 +1562,67 @@ void ge_vr_fov_override(PPCRegister& player) {
 }
 
 namespace {
+// The local player holds two copies of the camera matrix (row-major 4x4 at
+// +0x00 and +0x40): row 0 = right, row 1 = up, row 2 = forward, row 3 =
+// position. Stereo moves the position along the right axis per render pass.
+struct GeVrCamSave {
+  uint32_t player = 0;
+  float pos[2][3] = {};
+};
+GeVrCamSave g_vr_cam_save;
+
+uint32_t ge_vr_local_player(uint8_t* base) {
+  for (int i = 0; i < 4; ++i) {
+    uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
+    if (p && LD32(base, p + 0x904u) == 0u) return p;
+  }
+  return 0;
+}
+
+void ge_vr_cam_save(uint8_t* base) {
+  g_vr_cam_save.player = ge_vr_local_player(base);
+  if (!g_vr_cam_save.player) return;
+  for (int m = 0; m < 2; ++m) {
+    for (int c = 0; c < 3; ++c) {
+      g_vr_cam_save.pos[m][c] = LDF32(base, g_vr_cam_save.player + m * 0x40u + 0x30u + c * 4u);
+    }
+  }
+}
+
+// Set the camera position to the saved one plus `offset` along the right axis.
+void ge_vr_cam_offset(uint8_t* base, float offset) {
+  const uint32_t p = g_vr_cam_save.player;
+  if (!p) return;
+  for (int m = 0; m < 2; ++m) {
+    const uint32_t mat = p + m * 0x40u;
+    for (int c = 0; c < 3; ++c) {
+      const float right = LDF32(base, mat + 0x00u + c * 4u);
+      STF32(base, mat + 0x30u + c * 4u, g_vr_cam_save.pos[m][c] + right * offset);
+    }
+  }
+}
+
+// Eye of the render pass in progress: -1 mono, 0 left, 1 right.
+std::atomic<int> g_vr_pass_eye{-1};
+
 // True while the second (right-eye) render pass is running.
 std::atomic<bool> g_vr_second_pass{false};
 }  // namespace
+
+// Right after the render rebuilds the camera matrix (sub_82188B48), move the
+// eye sideways by half the eye separation for this pass. The unshifted
+// position is saved and restored after the stereo pair so game logic that
+// reads the camera matrix later in the tick sees the real one.
+void ge_vr_after_camera() {
+#ifdef GE_HAVE_VR
+  const int eye = g_vr_pass_eye.load(std::memory_order_relaxed);
+  if (eye < 0) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  ge_vr_cam_save(base);
+  const float h = ge::vr::HalfEyeSeparationGameUnits();
+  ge_vr_cam_offset(base, eye == 0 ? -h : h);
+#endif
+}
 
 // sub_820AE0D8 advances the animation clock; run it only in the first pass.
 bool ge_vr_skip_anim_tick() { return g_vr_second_pass.load(std::memory_order_relaxed); }
@@ -1563,8 +1638,7 @@ void ge_vr_render_pre(PPCRegister& r1) {
   (void)r1;
   const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
   ge::vr::SetRenderEye(stereo ? 0 : -1);
-  // TODO: camera offset -HalfEyeSeparationGameUnits() along the camera's right
-  // axis, once the camera position field is known.
+  g_vr_pass_eye.store(stereo ? 0 : -1, std::memory_order_relaxed);
 #else
   (void)r1;
 #endif
@@ -1575,17 +1649,20 @@ void ge_vr_render_post(PPCRegister& r1) {
   const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
   if (!stereo) {
     ge::vr::SetRenderEye(-1);
+    g_vr_pass_eye.store(-1, std::memory_order_relaxed);
     return;
   }
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   const PPCContext saved = *ctx;
   ge::vr::SetRenderEye(1);
-  // TODO: camera offset +HalfEyeSeparationGameUnits().
+  g_vr_pass_eye.store(1, std::memory_order_relaxed);
   ctx->r1.u64 = r1.u64;
   ctx->r3.u64 = static_cast<uint64_t>(r1.u32 + 208u);  // same argument as the original call
   g_vr_second_pass.store(true, std::memory_order_relaxed);
   sub_82188D50(*ctx, base);
   g_vr_second_pass.store(false, std::memory_order_relaxed);
+  ge_vr_cam_offset(base, 0.f);  // back to the real (saved) camera position
+  g_vr_pass_eye.store(-1, std::memory_order_relaxed);
   *ctx = saved;
   ge::vr::SetRenderEye(-1);
 #else
