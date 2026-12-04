@@ -137,8 +137,8 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
 REXCVAR_DEFINE_DOUBLE(ge_vr_hud_scale, 0.8, "VR",
                       "Head-tracked play: scale the HUD (text, ammo, health) toward the centre "
                       "of the view; 1 = the game's own placement");
-REXCVAR_DEFINE_BOOL(ge_vr_msg_panel, true, "VR",
-                    "Show the text of ./ge_msg on a panel above the left controller (hidden when empty)");
+REXCVAR_DEFINE_BOOL(ge_vr_msg_panel, false, "VR",
+                    "Developer tool: show the text of ./ge_msg (and ge_type.py input) on a panel in the headset");
 REXCVAR_DEFINE_BOOL(ge_vr_msg_on_hand, false, "VR",
                     "Attach the message panel to the left controller instead of placing it low "
                     "in front of you (visible when you look down)");
