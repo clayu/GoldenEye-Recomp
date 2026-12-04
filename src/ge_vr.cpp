@@ -44,6 +44,8 @@
 #include <unistd.h>
 
 REXCVAR_DEFINE_BOOL(ge_vr_enable, false, "VR", "Output to an OpenXR headset (restart required)");
+REXCVAR_DEFINE_BOOL(ge_vr_restart, false, "VR",
+                    "Set to true to rebuild the VR session now (it resets itself to false)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_screen_distance, 2.0, "VR",
                       "Virtual screen distance in metres (screen mode)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_screen_width, 2.4, "VR", "Virtual screen width in metres (screen mode)");
@@ -568,7 +570,9 @@ XrQuaternionf YawPitchToQuat(float yaw_deg, float pitch_deg) {
   X(vkQueueSubmit)             \
   X(vkCreateFence)             \
   X(vkWaitForFences)           \
-  X(vkResetFences)
+  X(vkResetFences)             \
+  X(vkDeviceWaitIdle)          \
+  X(vkDestroyDevice)
 #define GE_DECL(name) PFN_##name name##_ = nullptr;
 GE_VK_FUNCS(GE_DECL)
 GE_VK_DEVICE_FUNCS(GE_DECL)
@@ -613,6 +617,24 @@ class VrOutput {
     Loop();
     stop_capture_ = true;
     capture_thread_.join();
+    Teardown();
+  }
+
+  // Release the session, the OpenXR instance and this thread's Vulkan device
+  // so a new VrOutput can start from scratch (headset reconnects, runtime
+  // restarts, ge_vr_restart).
+  void Teardown() {
+    if (device_ && vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
+    if (session_ != XR_NULL_HANDLE) xrDestroySession(session_);  // also its swapchains/spaces
+    session_ = XR_NULL_HANDLE;
+    if (instance_ != XR_NULL_HANDLE) xrDestroyInstance(instance_);
+    instance_ = XR_NULL_HANDLE;
+    if (device_ && vkDestroyDevice_) vkDestroyDevice_(device_, nullptr);
+    device_ = VK_NULL_HANDLE;
+    if (vk_instance_ && vkDestroyInstance_) vkDestroyInstance_(vk_instance_, nullptr);
+    vk_instance_ = VK_NULL_HANDLE;
+    g_active.store(false, std::memory_order_relaxed);
+    REXLOG_INFO("GEVR: session torn down");
   }
 
  private:
@@ -1478,7 +1500,20 @@ class VrOutput {
       XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
       XrFrameState fs{XR_TYPE_FRAME_STATE};
       const auto t_wait0 = std::chrono::steady_clock::now();
-      if (XR_FAILED(xrWaitFrame(session_, &fwi, &fs))) {
+      if (REXCVAR_GET(ge_vr_restart)) {
+        rex::cvar::SetFlagByName("ge_vr_restart", "false");
+        REXLOG_INFO("GEVR: restart requested");
+        exit_ = true;
+        break;
+      }
+      const XrResult wait_result = xrWaitFrame(session_, &fwi, &fs);
+      if (wait_result == XR_ERROR_SESSION_LOST || wait_result == XR_ERROR_INSTANCE_LOST) {
+        REXLOG_WARN("GEVR: xrWaitFrame reports the session/instance lost ({}); rebuilding",
+                    static_cast<int>(wait_result));
+        exit_ = true;
+        break;
+      }
+      if (XR_FAILED(wait_result)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         continue;
       }
@@ -1687,7 +1722,13 @@ class VrOutput {
       fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
       fei.layerCount = static_cast<uint32_t>(layers.size());
       fei.layers = layers.data();
-      xrEndFrame(session_, &fei);
+      const XrResult end_result = xrEndFrame(session_, &fei);
+      if (end_result == XR_ERROR_SESSION_LOST || end_result == XR_ERROR_INSTANCE_LOST) {
+        REXLOG_WARN("GEVR: xrEndFrame reports the session/instance lost ({}); rebuilding",
+                    static_cast<int>(end_result));
+        exit_ = true;
+        break;
+      }
       {
         // Diagnostic: log VR frames far slower than the headset interval.
         const auto now = std::chrono::steady_clock::now();
@@ -1871,8 +1912,18 @@ void StartIfEnabled() {
   rex::graphics::g_on_host_swap = &OnHostSwap;
   rex::graphics::g_stereo_clip_x_provider = &StereoClipX;
   std::thread([] {
-    VrOutput out;
-    out.Run();
+    // Supervisor: whenever the session ends (headset slept and the runtime
+    // stopped it, WiVRn restarted, a lost session, or ge_vr_restart), build a
+    // fresh one. Frame sharing re-imports on its own; the game-side producer
+    // and its exported images are unaffected.
+    for (int attempt = 0;; ++attempt) {
+      {
+        VrOutput out;
+        out.Run();
+      }
+      REXLOG_INFO("GEVR: rebuilding the VR session (attempt {})", attempt + 1);
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
   }).detach();
 }
 
