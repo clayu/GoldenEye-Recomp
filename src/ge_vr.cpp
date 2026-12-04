@@ -73,6 +73,9 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
 REXCVAR_DEFINE_BOOL(ge_vr_reticle, true, "VR", "Show a reticle where the gun is aimed");
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_size, 1.0, "VR", "Reticle size in degrees");
+REXCVAR_DEFINE_BOOL(ge_vr_aim_parallax, true, "VR",
+                    "Correct motion aim for the hand's offset from the eyes, using the "
+                    "measured depth under the crosshair");
 REXCVAR_DEFINE_BOOL(ge_vr_reticle_auto_depth, true, "VR",
                     "Place the reticle at the depth of the surface under the crosshair, "
                     "measured from the stereo pair (falls back to ge_vr_reticle_distance)");
@@ -129,6 +132,11 @@ PadState g_pad;  // guarded by g_state_mutex
 struct HandAim {
   float yaw = 0, pitch = 0;
   bool valid = false;
+  // Ray origin/direction and the eyes' midpoint, in the local space (metres).
+  bool have_pos = false;
+  float hx = 0, hy = 0, hz = 0;  // hand
+  float dx = 0, dy = 0, dz = -1;  // unit aim direction
+  float ex = 0, ey = 0, ez = 0;  // eyes
 };
 HandAim g_hand_aim;  // guarded by g_state_mutex
 
@@ -1782,6 +1790,16 @@ class VrOutput {
           ha.yaw = std::atan2(-fx, -fz) * kRad2Deg;
           ha.pitch = std::asin(std::fmax(-1.f, std::fmin(1.f, fy))) * kRad2Deg;
           ha.valid = true;
+          ha.dx = fx; ha.dy = fy; ha.dz = fz;
+          if ((loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && views_ok) {
+            ha.hx = loc.pose.position.x;
+            ha.hy = loc.pose.position.y;
+            ha.hz = loc.pose.position.z;
+            ha.ex = 0.5f * (views[0].pose.position.x + views[1].pose.position.x);
+            ha.ey = 0.5f * (views[0].pose.position.y + views[1].pose.position.y);
+            ha.ez = 0.5f * (views[0].pose.position.z + views[1].pose.position.z);
+            ha.have_pos = true;
+          }
         }
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_hand_aim = ha;
@@ -2055,10 +2073,35 @@ bool IsActive() { return g_active.load(std::memory_order_relaxed); }
 
 bool GetHandAimAngles(float& yaw_deg, float& pitch_deg) {
   if (!REXCVAR_GET(ge_vr_motion_aim)) return false;
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  if (!g_hand_aim.valid) return false;
-  yaw_deg = g_hand_aim.yaw;
-  pitch_deg = g_hand_aim.pitch;
+  HandAim ha;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    ha = g_hand_aim;
+  }
+  if (!ha.valid) return false;
+  yaw_deg = ha.yaw;
+  pitch_deg = ha.pitch;
+  // Hand-offset (parallax) correction: the gun ray starts at the hand, a
+  // few tens of cm below and beside the eyes. Aim the view-space crosshair at
+  // the point where the hand ray reaches the depth of what is under the
+  // crosshair (measured from the stereo pair), not parallel to the hand ray.
+  if (REXCVAR_GET(ge_vr_aim_parallax) && ha.have_pos) {
+    float dist = static_cast<float>(REXCVAR_GET(ge_vr_reticle_distance));
+    const float z = depth::g_depth_m.load(std::memory_order_relaxed);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (z > 0.f && now_ms - depth::g_depth_time_ms.load(std::memory_order_relaxed) < 750) dist = z;
+    const float px = ha.hx + ha.dx * dist - ha.ex;
+    const float py = ha.hy + ha.dy * dist - ha.ey;
+    const float pz = ha.hz + ha.dz * dist - ha.ez;
+    const float len = std::sqrt(px * px + py * py + pz * pz);
+    if (len > 0.05f) {
+      constexpr float kRad2Deg = 57.29577951308232f;
+      yaw_deg = std::atan2(-px, -pz) * kRad2Deg;
+      pitch_deg = std::asin(std::fmax(-1.f, std::fmin(1.f, py / len))) * kRad2Deg;
+    }
+  }
   return true;
 }
 
