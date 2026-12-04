@@ -97,7 +97,7 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_msg_z, 0.0, "VR",
                       "Message panel offset along the controller, metres (negative = forward)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_msg_tilt, -40.0, "VR",
                       "Message panel tilt in degrees (negative faces it up toward the eyes)");
-REXCVAR_DEFINE_DOUBLE(ge_vr_msg_width, 0.26, "VR", "Message panel width in metres");
+REXCVAR_DEFINE_DOUBLE(ge_vr_msg_width, 0.42, "VR", "Message panel width in metres");
 REXCVAR_DEFINE_BOOL(ge_vr_reticle, true, "VR", "Show a reticle where the gun is aimed");
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_size, 1.0, "VR", "Reticle size in degrees");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_parallax, true, "VR",
@@ -1635,7 +1635,7 @@ class VrOutput {
 
   // Message panel: ./ge_msg is polled about twice a second; when it changes,
   // its text is word-wrapped and drawn into the panel image.
-  static constexpr uint32_t kMsgW = 1024, kMsgH = 512;
+  static constexpr uint32_t kMsgW = 768, kMsgH = 448;
   bool msg_font_tried_ = false;
   std::vector<uint8_t> msg_font_data_;
   stbtt_fontinfo msg_font_{};
@@ -1742,8 +1742,8 @@ class VrOutput {
   bool RenderMsg() {
     if (!LoadMsgFont()) return false;
     std::vector<uint8_t> px(kMsgW * kMsgH * 4, 0);
-    constexpr int kBorder = 6, kPad = 22, kInputRows = 3;
-    const float px_h = 30.f;
+    constexpr int kBorder = 4, kPad = 14, kInputRows = 2;
+    const float px_h = 26.f;
     const float scale = stbtt_ScaleForPixelHeight(&msg_font_, px_h);
     int asc = 0, desc = 0, gap = 0, adv = 0, lsb = 0;
     stbtt_GetFontVMetrics(&msg_font_, &asc, &desc, &gap);
