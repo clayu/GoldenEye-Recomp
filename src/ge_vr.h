@@ -42,6 +42,10 @@ void OnGuestSwap(float actual_fov_v_deg, bool have_pitch, float actual_pitch_deg
 // camera, and the vertical field of view (degrees) to render with.
 bool ImmersiveWanted();
 float ImmersiveFov();
+// FOV (vertical, degrees) and aspect the game uses to turn the crosshair
+// position into a shot direction; 0 = same as the rendered view.
+float AimFovV();
+float AimAspect();
 // Seated recline in degrees (+ = leaning back), subtracted from head pitch.
 float ReclineDeg();
 // Whether auto-aim stays on during head-tracked play.

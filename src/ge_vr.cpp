@@ -79,6 +79,11 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 28.0, "VR",
                       "Game units per metre, for the eye separation (larger = stronger depth)");
 REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
                     "Aim the gun with the right controller instead of the view centre");
+REXCVAR_DEFINE_DOUBLE(ge_vr_aim_fov, 0.0, "VR",
+                      "Vertical FOV (degrees) the game uses to turn the crosshair into a shot "
+                      "direction; 0 = the rendered FOV. Tune if shots under/overshoot the reticle");
+REXCVAR_DEFINE_DOUBLE(ge_vr_aim_aspect, 1.7777778, "VR",
+                      "Aspect ratio the game uses for the shot direction (16:9 = 1.778, 4:3 = 1.333)");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
@@ -2423,6 +2428,8 @@ bool ImmersiveWanted() { return REXCVAR_GET(ge_vr_immersive); }
 bool AutoAimWanted() { return REXCVAR_GET(ge_vr_auto_aim); }
 float ReclineDeg() { return static_cast<float>(REXCVAR_GET(ge_vr_recline)); }
 float ImmersiveFov() { return static_cast<float>(REXCVAR_GET(ge_vr_fov)); }
+float AimFovV() { return static_cast<float>(REXCVAR_GET(ge_vr_aim_fov)); }
+float AimAspect() { return static_cast<float>(REXCVAR_GET(ge_vr_aim_aspect)); }
 
 bool GetHeadAngles(float& yaw_deg, float& pitch_deg, float& roll_deg) {
   std::lock_guard<std::mutex> lock(g_state_mutex);

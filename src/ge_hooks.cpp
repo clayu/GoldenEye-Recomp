@@ -1541,20 +1541,27 @@ void ge_vr_head_camera(uint8_t* base) {
     if (d_yaw > 180.f) d_yaw -= 360.f;
     if (d_yaw < -180.f) d_yaw += 360.f;
     const float d_pitch = hand_pitch + ge::vr::AimPitchOffset() - view_pitch;  // + = above
-    const float half_v = 0.5f * fov * kDeg2Rad;
-    const float tan_v = std::tan(half_v);
-    const float tan_h = tan_v * (16.f / 9.f);
     auto clamp1 = [](float v) { return std::fmax(-1.f, std::fmin(1.f, v)); };
-    // Crosshair/gun offsets are screen-normalised: +X = right; +Y = down
-    // (flip with ge_vr_aim_flip_y if the game proves the opposite).
-    const float cx = clamp1(std::tan(-d_yaw * kDeg2Rad) / tan_h);
-    float cy = clamp1(std::tan(-d_pitch * kDeg2Rad) / tan_v);
+    const float tx = std::tan(-d_yaw * kDeg2Rad), ty = std::tan(-d_pitch * kDeg2Rad);
+    // Reticle: where the hand points, in the rendered view's screen terms.
+    const float tan_v = std::tan(0.5f * fov * kDeg2Rad);
+    const float tan_h = tan_v * (16.f / 9.f);
+    const float vis_x = clamp1(tx / tan_h), vis_y = clamp1(ty / tan_v);
+    // Game crosshair/gun: the game turns these into a shot direction with
+    // its own FOV/aspect (ge_vr_aim_fov / ge_vr_aim_aspect), which can differ
+    // from the rendered one; scale so the shot goes where the hand points.
+    // Screen-normalised: +X = right; +Y = down (ge_vr_aim_flip_y reverses).
+    const float aim_fov = ge::vr::AimFovV() > 0.f ? ge::vr::AimFovV() : fov;
+    const float aim_tan_v = std::tan(0.5f * aim_fov * kDeg2Rad);
+    const float aim_tan_h = aim_tan_v * ge::vr::AimAspect();
+    const float cx = clamp1(tx / aim_tan_h);
+    float cy = clamp1(ty / aim_tan_v);
     if (ge::vr::AimFlipY()) cy = -cy;
     STF32(base, player + 0x10A8u, cx);
     STF32(base, player + 0x10ACu, cy);
     STF32(base, player + 0x10BCu, cx);
     STF32(base, player + 0x10C0u, cy);
-    ge::vr::SetTickCrosshair(true, cx, ge::vr::AimFlipY() ? -cy : cy);
+    ge::vr::SetTickCrosshair(true, vis_x, vis_y);
   }
 }
 }  // namespace
