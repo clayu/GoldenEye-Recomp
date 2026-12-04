@@ -93,6 +93,9 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_aim_smooth_beta, 0.15, "VR",
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");
+REXCVAR_DEFINE_DOUBLE(ge_vr_hud_scale, 0.8, "VR",
+                      "Head-tracked play: scale the HUD (text, ammo, health) toward the centre "
+                      "of the view; 1 = the game's own placement");
 REXCVAR_DEFINE_BOOL(ge_vr_msg_panel, true, "VR",
                     "Show the text of ./ge_msg on a panel above the left controller (hidden when empty)");
 REXCVAR_DEFINE_BOOL(ge_vr_msg_on_hand, false, "VR",
@@ -2623,6 +2626,10 @@ void StartIfEnabled() {
   if (!started.compare_exchange_strong(expected, true)) return;
   rex::graphics::g_on_host_swap = &OnHostSwap;
   rex::graphics::g_stereo_clip_x_provider = &StereoClipX;
+  rex::graphics::g_stereo_hud_shrink_provider = [] {
+    const float s = static_cast<float>(REXCVAR_GET(ge_vr_hud_scale));
+    return std::fmax(0.f, std::fmin(0.9f, 1.f - s));
+  };
   // Desktop testing without a headset: run the frame-sharing producer (and the
   // depth probe in it) without waiting for a VR session.
   if (REXCVAR_GET(ge_vr_replay_test) && rex::ui::vulkan::g_external_image_sharing_supported) {
