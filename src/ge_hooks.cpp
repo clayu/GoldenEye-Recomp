@@ -1377,6 +1377,20 @@ void ge_ctl_memory(const std::string& line) {
     sp.ticks = int(b);
     REXKRNL_INFO("GECTL pad buttons={:04X} ticks={} sticks=({},{}) ({},{}) triggers={},{}", a, b,
                  lx, ly, rx, ry, lt, rt);
+  } else if ((c == "dump" || c == "dumpp") &&
+             std::sscanf(line.c_str(), "%*s %x %x", &a, &b) == 2) {
+    // dump <addr> <len> <file> / dumpp <player offset> <len> <file>: raw
+    // guest bytes (big-endian) to a file, for diffing snapshots.
+    char path[512] = {};
+    std::sscanf(line.c_str(), "%*s %*x %*x %511s", path);
+    const uint32_t start = (c == "dumpp") ? (player ? player + a : 0u) : a;
+    if (start && b <= 0x1000000u && path[0]) {
+      if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(base + start, 1, b, f);
+        std::fclose(f);
+      }
+    }
+    REXKRNL_INFO("GECTL {} {:08X} len={:X} -> {}", c, start, b, path);
   } else if (c == "pokep" && player && std::sscanf(line.c_str(), "%*s %x %f", &a, &v) == 2) {
     STF32(base, player + a, v);
     REXKRNL_INFO("GECTL pokep +{:X}={:g}", a, v);
