@@ -432,11 +432,20 @@ void OnGuestOutputRefreshed(const rex::ui::vulkan::VulkanDevice* device, VkImage
   p.value = value;
   // This frame's state: the swap queue front is the swap being processed now
   // (OnHostSwap pops it right after the refresh).
+  // State of this frame: for the guest swap it is the queue front (popped
+  // right after the refresh); for the replayed right eye it is the state
+  // popped by the left eye's present.
+  const int present_eye = rex::graphics::g_stereo_present_eye.load(std::memory_order_relaxed);
   RenderState st;
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
-    st = g_swap_queue.empty() ? g_tick_state : g_swap_queue.front();
+    if (present_eye == 1) {
+      st = g_host_state;
+    } else {
+      st = g_swap_queue.empty() ? g_tick_state : g_swap_queue.front();
+    }
   }
+  st.eye = present_eye;
   std::lock_guard<std::mutex> lock(g_share_mutex);
   g_share_latest = {value, slot, st, width, height, p.generation};
   if (st.eye == 0 || st.eye == 1) g_share_eye[st.eye] = g_share_latest;
@@ -452,16 +461,11 @@ int g_eyeshot_eye = -2;  // -2 = no request
 std::string g_eyeshot_path;
 std::string g_eyeshot_pair_right;  // if set: after the left shot, take the next right one
 
-// Eye whose draws the command processor is processing now: after a left swap
-// the next draws are the right eye's, after a right swap the next tick's left.
-std::atomic<int> g_cp_draw_eye{-1};
-
-// Clip-space X offset for the current eye's draws (SDK per-draw hook). Moving
-// the eye by d along the camera's right axis maps to x_clip -= d * P00, with
+// Clip-space X offset for the eye being drawn (SDK per-draw hook). Moving the
+// eye by d along the camera's right axis maps to x_clip -= d * P00, with
 // P00 = 1 / tan(horizontal half-FOV).
-float StereoClipX() {
-  const int eye = g_cp_draw_eye.load(std::memory_order_relaxed);
-  if (eye < 0 || !REXCVAR_GET(ge_vr_stereo)) return 0.0f;
+float StereoClipX(int eye) {
+  if (eye < 0) return 0.0f;
   const float half_sep = static_cast<float>(0.5 * REXCVAR_GET(ge_vr_ipd_mm) * 0.001 *
                                             REXCVAR_GET(ge_vr_world_scale));
   const float half_v = 0.5f * static_cast<float>(REXCVAR_GET(ge_vr_fov)) * 0.017453292519943295f;
@@ -470,17 +474,19 @@ float StereoClipX() {
   return (eye == 0 ? 1.0f : -1.0f) * half_sep * p00;
 }
 
-void OnHostSwap() {
+// Called after each host present. eye 0/-1: a guest swap (pops its state);
+// eye 1: the replayed right eye of the same guest frame (reuses that state).
+void OnHostSwap(int eye) {
   RenderState st;
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
-    if (!g_swap_queue.empty()) {
+    if (eye != 1 && !g_swap_queue.empty()) {
       g_host_state = g_swap_queue.front();
       g_swap_queue.pop_front();
     }
+    g_host_state.eye = eye;
     st = g_host_state;
   }
-  g_cp_draw_eye.store(st.eye == 0 ? 1 : (st.eye == 1 ? 0 : -1), std::memory_order_relaxed);
   g_host_seq.fetch_add(1, std::memory_order_release);
   // Debug eye capture: the guest output now holds exactly this swap's frame.
   std::string path;
@@ -1823,17 +1829,11 @@ void SetTickCrosshair(bool valid, float x, float y) {
   g_tick_state.cy = y;
 }
 
-void SetRenderEye(int eye) {
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  g_tick_state.eye = eye;
+void SetStereoReplay(bool immersive) {
+  rex::graphics::g_stereo_replay_enabled.store(immersive && REXCVAR_GET(ge_vr_stereo),
+                                               std::memory_order_relaxed);
 }
 
-bool StereoWanted() { return REXCVAR_GET(ge_vr_stereo); }
-
-float HalfEyeSeparationGameUnits() {
-  return static_cast<float>(0.5 * REXCVAR_GET(ge_vr_ipd_mm) * 0.001 *
-                            REXCVAR_GET(ge_vr_world_scale));
-}
 
 float AimPitchOffset() { return static_cast<float>(REXCVAR_GET(ge_vr_aim_pitch_offset)); }
 

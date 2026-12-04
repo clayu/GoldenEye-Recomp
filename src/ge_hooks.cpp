@@ -1486,6 +1486,7 @@ void ge_vr_head_camera(uint8_t* base) {
     have_prev = false;
     g_vr_force_fov.store(false, std::memory_order_relaxed);
     ge::vr::SetTickRenderState(false, 0, 0, 60);
+    ge::vr::SetStereoReplay(false);
     return;
   }
   // Game yaw grows when turning right; OpenXR yaw grows when turning left.
@@ -1533,6 +1534,7 @@ void ge_vr_head_camera(uint8_t* base) {
   STF32(base, player + GE_VR_OFF_FOV + 4, fov);
   STF32(base, player + GE_VR_OFF_FOV + 8, fov);
   ge::vr::SetTickRenderState(true, yaw, pitch, fov);
+  ge::vr::SetStereoReplay(true);
 
   // Motion aim: put the crosshair and gun where the right hand points,
   // relative to this tick's view (head yaw, rendered pitch, current FOV).
@@ -1573,116 +1575,6 @@ void ge_vr_fov_override(PPCRegister& player) {
   STF32(base, player.u32 + 0x126Cu, g_vr_fov_value.load(std::memory_order_relaxed));
 #else
   (void)player;
-#endif
-}
-
-namespace {
-// Eye of the render pass in progress: -1 mono, 0 left, 1 right.
-std::atomic<int> g_vr_pass_eye{-1};
-
-// True while the second (right-eye) render pass is running.
-std::atomic<bool> g_vr_second_pass{false};
-}  // namespace
-
-// sub_820AE0D8 returns the render's "skip this frame" flag. In the second
-// (right-eye) pass skip the call and force the flag to 0 so the pass draws.
-bool ge_vr_second_pass_noskip(PPCRegister& r3) {
-  if (!g_vr_second_pass.load(std::memory_order_relaxed)) return false;
-  r3.u64 = 0;
-  return true;
-}
-
-// VR stereo. The main loop calls the frame render (sub_82188D50, which also
-// presents) once per tick at 0x8218A058. During head-tracked play, tag that
-// pass as the left eye, then (post hook, before the next instruction) render
-// it again as the right eye. The camera is moved sideways only around the
-// render passes, so game logic never sees it. CPU registers are restored after
-// the extra pass so the loop continues exactly as before.
-void ge_vr_render_pre(PPCRegister& r1) {
-#ifdef GE_HAVE_VR
-  (void)r1;
-  const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
-  ge::vr::SetRenderEye(stereo ? 0 : -1);
-  g_vr_pass_eye.store(stereo ? 0 : -1, std::memory_order_relaxed);
-#else
-  (void)r1;
-#endif
-}
-
-void ge_vr_render_post(PPCRegister& r1, PPCRegister& r15, PPCRegister& r18, PPCRegister& r28,
-                       PPCRegister& f29, PPCRegister& f31) {
-#ifdef GE_HAVE_VR
-  const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
-  if (!stereo) {
-    ge::vr::SetRenderEye(-1);
-    g_vr_pass_eye.store(-1, std::memory_order_relaxed);
-    return;
-  }
-  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
-  const PPCContext saved = *ctx;
-  ctx->r1.u64 = r1.u64;
-  const uint32_t sp = r1.u32;
-  const uint32_t dev = LD32(base, r28.u32 + 13356u);
-
-  // 1) Present the left eye: the same tail the main loop runs after the render
-  //    (0x8218A05C..0x8218A0F4), minus sub_820AE0D8 (the animation tick), whose
-  //    "skip the clear" result we take as false.
-  sub_8209E1C0(*ctx, base);
-  if (ctx->r3.u32 & 2u) {
-    ctx->r3.u64 = dev;
-    sub_82195588(*ctx, base);
-    const uint64_t r31v = ctx->r3.u64;
-    ctx->r3.u64 = dev;
-    ctx->r4.u64 = 0;
-    sub_82195F68(*ctx, base);
-    ctx->r3.u64 = dev;
-    sub_821996F0(*ctx, base);
-    for (uint32_t o = 192; o <= 204; o += 4) STF32(base, sp + o, static_cast<float>(f31.f64));
-    ctx->r10.u64 = sp + 192u;
-    ctx->r6.u64 = LD32(base, r15.u32 - 31548u);
-    ctx->r9.u64 = 0;
-    ctx->r3.u64 = dev;
-    ctx->r8.u64 = 0;
-    ctx->f1.f64 = f29.f64;
-    ctx->r7.u64 = 0;
-    ST32(base, sp + 100u, r18.u32);
-    ctx->r5.u64 = 0;
-    ST32(base, sp + 92u, r18.u32);
-    ctx->r4.u64 = 256;
-    sub_82197C48(*ctx, base);  // clear for the next render
-    ctx->r5.u64 = 0;
-    ctx->r4.u64 = LD32(base, r15.u32 - 31548u);
-    ctx->r3.u64 = dev;
-    sub_821996F8(*ctx, base);  // present (tagged as the left eye)
-    ctx->r4.u64 = r31v;
-    ctx->r3.u64 = dev;
-    sub_82195F68(*ctx, base);
-  }
-
-  // 2) Render the right eye. The main loop's own tail presents it, so the
-  //    right-eye tag stays set until the next tick's pre hook.
-  ge::vr::SetRenderEye(1);
-  g_vr_pass_eye.store(1, std::memory_order_relaxed);
-  ctx->r1.u64 = r1.u64;
-  // Per-frame setup the main loop runs right before its render call
-  // (0x8218A03C..0x8218A050: li r6,255; li r5,0; li r4,0; li r3,0; then these
-  // two calls). Without it the second render draws into a surface that is no
-  // longer set up and the presented right-eye frame is black.
-  ctx->r3.u64 = 0;
-  ctx->r4.u64 = 0;
-  ctx->r5.u64 = 0;
-  ctx->r6.u64 = 255;
-  sub_8238D668(*ctx, base);
-  sub_8238D4E8(*ctx, base);
-  ctx->r1.u64 = r1.u64;
-  ctx->r3.u64 = static_cast<uint64_t>(sp + 208u);  // same argument as the original call
-  g_vr_second_pass.store(true, std::memory_order_relaxed);
-  sub_82188D50(*ctx, base);
-  g_vr_second_pass.store(false, std::memory_order_relaxed);
-  g_vr_pass_eye.store(-1, std::memory_order_relaxed);
-  *ctx = saved;
-#else
-  (void)r1; (void)r15; (void)r18; (void)r28; (void)f29; (void)f31;
 #endif
 }
 

@@ -323,25 +323,3 @@ address = 0x820CB640
 name = "ge_vr_fov_override"
 registers = ["r10"]
 after_instruction = true
-# VR stereo: run the frame render (sub_82188D50) a second time per tick, once
-# per eye. The pre hook tags the first render as the left eye; the post hook
-# renders the right eye and restores the camera and registers.
-[[midasm_hook]]
-address = 0x8218A058
-name = "ge_vr_render_pre"
-registers = ["r1"]
-after_instruction = false
-[[midasm_hook]]
-address = 0x8218A05C
-name = "ge_vr_render_post"
-registers = ["r1", "r15", "r18", "r28", "f29", "f31"]
-after_instruction = false
-# VR stereo: sub_820AE0D8 (first call in the frame render) returns a "skip
-# this render" flag; the render exits early when it's non-zero. The second
-# (right-eye) pass skips the call and forces the flag to 0, so it always draws.
-[[midasm_hook]]
-address = 0x82188D64
-name = "ge_vr_second_pass_noskip"
-registers = ["r3"]
-after_instruction = false
-jump_address_on_true = 0x82188D68
