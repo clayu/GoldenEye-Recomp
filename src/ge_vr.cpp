@@ -60,8 +60,9 @@ REXCVAR_DEFINE_INT32(ge_vr_capture_delay_ms, 6, "VR",
 REXCVAR_DEFINE_BOOL(ge_vr_stereo, true, "VR",
                     "Render the 3D view once per eye each tick (true stereo)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_ipd_mm, 64.0, "VR", "Eye separation (IPD) in millimetres");
-REXCVAR_DEFINE_INT32(ge_vr_stereo_debug, 0, "VR",
-                     "TEMP: 1 = show the left frame in both eyes, 2 = the right frame in both");
+REXCVAR_DEFINE_BOOL(ge_vr_debug_log, false, "VR",
+                    "VR diagnostic logging: stereo pairing, frame jumps and hitches, mode "
+                    "switches");
 REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 28.0, "VR",
                       "Game units per metre, for the eye separation (larger = stronger depth)");
 REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
@@ -1198,9 +1199,6 @@ class VrOutput {
     if (!l.value || !r.value || diff != 1 || l.generation != r.generation) {
       return false;
     }
-    const int dbg = REXCVAR_GET(ge_vr_stereo_debug);
-    if (dbg == 1) r = l;
-    if (dbg == 2) l = r;
     return CopySharedFrame(screen_, l, 0) && CopySharedFrame(screen_r_, r, 1);
   }
 
@@ -1267,23 +1265,6 @@ class VrOutput {
       // frames were displayed meanwhile (a capture at 2x takes longer than a
       // frame; discarding those dropped nearly every frame).
       last_seq = seq;
-      {
-        // Diagnostic: mean brightness of a sparse sample; log big drops.
-        static double prev_mean = -1;
-        uint64_t sum = 0, n = 0;
-        for (uint32_t y = 0; y < img.height; y += 37) {
-          const uint8_t* row = img.data.data() + size_t(y) * img.stride;
-          for (uint32_t x = 0; x < img.width; x += 41) {
-            sum += row[x * 4] + row[x * 4 + 1] + row[x * 4 + 2];
-            ++n;
-          }
-        }
-        const double mean = n ? double(sum) / (3.0 * n) : 0;
-        if (prev_mean > 20 && mean < prev_mean * 0.4) {
-          REXLOG_INFO("GEVRDARK seq={} mean {:.1f} -> {:.1f}", seq, prev_mean, mean);
-        }
-        prev_mean = mean;
-      }
       std::lock_guard<std::mutex> lock(capture_mutex_);
       std::swap(captured_, img);
       captured_state_ = st;
@@ -1538,7 +1519,7 @@ class VrOutput {
         const auto t_up0 = std::chrono::steady_clock::now();
         const bool shared = ShareActive();
         stereo_ready_ = shared && REXCVAR_GET(ge_vr_stereo) && ShareStereoToSwapchains();
-        {
+        if (REXCVAR_GET(ge_vr_debug_log)) {
           // Diagnostic: how many headset frames were genuinely stereo.
           static int n_stereo = 0, n_total = 0;
           static auto t0 = std::chrono::steady_clock::now();
@@ -1571,7 +1552,7 @@ class VrOutput {
           const RenderState& st = pending_state_;
           // Diagnostic: a large jump in declared orientation between two
           // consecutive displayed frames.
-          if (st.immersive && image_state_.immersive) {
+          if (REXCVAR_GET(ge_vr_debug_log) && st.immersive && image_state_.immersive) {
             float dy = st.yaw - image_state_.yaw;
             if (dy > 180.f) dy -= 360.f;
             if (dy < -180.f) dy += 360.f;
@@ -1695,7 +1676,8 @@ class VrOutput {
             std::chrono::duration<double, std::milli>(now - last_frame_end_).count();
         const double wait_ms =
             std::chrono::duration<double, std::milli>(t_wait1 - t_wait0).count();
-        if (last_frame_end_.time_since_epoch().count() && frame_ms > 30.0) {
+        if (REXCVAR_GET(ge_vr_debug_log) && last_frame_end_.time_since_epoch().count() &&
+            frame_ms > 30.0) {
           REXLOG_INFO("GEVRHITCH frame={:.1f}ms wait={:.1f}ms upload={:.1f}ms", frame_ms, wait_ms,
                       upload_ms);
         }
