@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace ge::vr {
 
@@ -67,5 +68,11 @@ bool GetPad(PadState& out);
 bool GetHandAimAngles(float& yaw_deg, float& pitch_deg);
 // Flip the vertical crosshair direction if the game's convention is reversed.
 bool AimFlipY();
+
+// Debug: capture the next frame tagged `eye` (0/1, or -1 mono) to a PPM file,
+// on the GPU thread right after its swap.
+void RequestEyeShot(int eye, const std::string& path);
+// Debug: capture the next left frame and the right frame right after it.
+void RequestEyePair(const std::string& left_path, const std::string& right_path);
 
 }  // namespace ge::vr

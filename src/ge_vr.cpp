@@ -60,6 +60,8 @@ REXCVAR_DEFINE_INT32(ge_vr_capture_delay_ms, 6, "VR",
 REXCVAR_DEFINE_BOOL(ge_vr_stereo, true, "VR",
                     "Render the 3D view once per eye each tick (true stereo)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_ipd_mm, 64.0, "VR", "Eye separation (IPD) in millimetres");
+REXCVAR_DEFINE_INT32(ge_vr_stereo_debug, 0, "VR",
+                     "TEMP: 1 = show the left frame in both eyes, 2 = the right frame in both");
 REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 100.0, "VR",
                       "Game units per metre, for the eye separation (larger = stronger depth)");
 REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
@@ -445,13 +447,74 @@ size_t QueueDepth() {
   return g_swap_queue.size();
 }
 
+std::mutex g_eyeshot_mutex;
+int g_eyeshot_eye = -2;  // -2 = no request
+std::string g_eyeshot_path;
+std::string g_eyeshot_pair_right;  // if set: after the left shot, take the next right one
+
+// Eye whose draws the command processor is processing now: after a left swap
+// the next draws are the right eye's, after a right swap the next tick's left.
+std::atomic<int> g_cp_draw_eye{-1};
+
+// Clip-space X offset for the current eye's draws (SDK per-draw hook). Moving
+// the eye by d along the camera's right axis maps to x_clip -= d * P00, with
+// P00 = 1 / tan(horizontal half-FOV).
+float StereoClipX() {
+  const int eye = g_cp_draw_eye.load(std::memory_order_relaxed);
+  if (eye < 0 || !REXCVAR_GET(ge_vr_stereo)) return 0.0f;
+  const float half_sep = static_cast<float>(0.5 * REXCVAR_GET(ge_vr_ipd_mm) * 0.001 *
+                                            REXCVAR_GET(ge_vr_world_scale));
+  const float half_v = 0.5f * static_cast<float>(REXCVAR_GET(ge_vr_fov)) * 0.017453292519943295f;
+  const float p00 = 1.0f / (std::tan(half_v) * (16.0f / 9.0f));
+  // Left eye sits at -half_sep: the scene shifts right (+X); right eye: -X.
+  return (eye == 0 ? 1.0f : -1.0f) * half_sep * p00;
+}
+
 void OnHostSwap() {
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  if (!g_swap_queue.empty()) {
-    g_host_state = g_swap_queue.front();
-    g_swap_queue.pop_front();
+  RenderState st;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (!g_swap_queue.empty()) {
+      g_host_state = g_swap_queue.front();
+      g_swap_queue.pop_front();
+    }
+    st = g_host_state;
   }
+  g_cp_draw_eye.store(st.eye == 0 ? 1 : (st.eye == 1 ? 0 : -1), std::memory_order_relaxed);
   g_host_seq.fetch_add(1, std::memory_order_release);
+  // Debug eye capture: the guest output now holds exactly this swap's frame.
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lock(g_eyeshot_mutex);
+    if (g_eyeshot_eye == -2 || g_eyeshot_eye != st.eye) return;
+    path = g_eyeshot_path;
+    if (st.eye == 0 && !g_eyeshot_pair_right.empty()) {
+      // Pair: the right eye of the same tick is the very next swap.
+      g_eyeshot_eye = 1;
+      g_eyeshot_path = g_eyeshot_pair_right;
+      g_eyeshot_pair_right.clear();
+    } else {
+      g_eyeshot_eye = -2;
+    }
+  }
+  auto* ks = rex::system::kernel_state();
+  auto* rt = ks ? ks->emulator() : nullptr;
+  auto* gs = rt ? static_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system()) : nullptr;
+  auto* pr = gs ? gs->presenter() : nullptr;
+  rex::ui::RawImage img;
+  if (!pr || !pr->CaptureGuestOutput(img) || !img.width) {
+    REXLOG_INFO("GEVR eyeshot eye={} FAILED", st.eye);
+    return;
+  }
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return;
+  std::fprintf(f, "P6\n%u %u\n255\n", img.width, img.height);
+  for (uint32_t y = 0; y < img.height; ++y) {
+    const uint8_t* row = img.data.data() + size_t(y) * img.stride;
+    for (uint32_t x = 0; x < img.width; ++x) std::fwrite(row + x * 4, 1, 3, f);
+  }
+  std::fclose(f);
+  REXLOG_INFO("GEVR eyeshot eye={} -> {}", st.eye, path);
 }
 
 void QuatToYawPitchRoll(const XrQuaternionf& q, float& yaw, float& pitch, float& roll) {
@@ -1123,10 +1186,15 @@ class VrOutput {
       l = g_share_eye[0];
       r = g_share_eye[1];
     }
-    // The right eye is rendered right after the left one in the same tick.
-    if (!l.value || !r.value || r.value != l.value + 1 || l.generation != r.generation) {
+    // Left and right are presented back to back, so the newest of each are
+    // adjacent frames (either order, depending on which arrived last).
+    const uint64_t diff = l.value > r.value ? l.value - r.value : r.value - l.value;
+    if (!l.value || !r.value || diff != 1 || l.generation != r.generation) {
       return false;
     }
+    const int dbg = REXCVAR_GET(ge_vr_stereo_debug);
+    if (dbg == 1) r = l;
+    if (dbg == 2) l = r;
     return CopySharedFrame(screen_, l, 0) && CopySharedFrame(screen_r_, r, 1);
   }
 
@@ -1464,6 +1532,30 @@ class VrOutput {
         const auto t_up0 = std::chrono::steady_clock::now();
         const bool shared = ShareActive();
         stereo_ready_ = shared && REXCVAR_GET(ge_vr_stereo) && ShareStereoToSwapchains();
+        {
+          // Diagnostic: how many headset frames were genuinely stereo.
+          static int n_stereo = 0, n_total = 0;
+          static auto t0 = std::chrono::steady_clock::now();
+          ++n_total;
+          n_stereo += stereo_ready_;
+          if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) {
+            SharedFrame l, r, latest;
+            {
+              std::lock_guard<std::mutex> lock(g_share_mutex);
+              l = g_share_eye[0];
+              r = g_share_eye[1];
+              latest = g_share_latest;
+            }
+            REXLOG_INFO("GEVRSTEREO {}/{} stereo | L v={} eye={} imm={} yaw={:.1f} pitch={:.1f} fov={:.1f} "
+                        "| R v={} eye={} imm={} yaw={:.1f} pitch={:.1f} fov={:.1f} | screen_r={}x{}",
+                        n_stereo, n_total, l.value, l.state.eye, l.state.immersive, l.state.yaw,
+                        l.state.pitch, l.state.fov_v, r.value, r.state.eye, r.state.immersive,
+                        r.state.yaw, r.state.pitch, r.state.fov_v, screen_r_.width,
+                        screen_r_.height);
+            n_stereo = n_total = 0;
+            t0 = std::chrono::steady_clock::now();
+          }
+        }
         if (stereo_ready_) {
           have_image_ = true;
           image_state_ = eye_state_[0];
@@ -1758,12 +1850,26 @@ void OnGuestSwap(float actual_fov_v_deg, bool have_pitch, float actual_pitch_deg
   while (g_swap_queue.size() > 8) g_swap_queue.pop_front();  // never let it drift
 }
 
+void RequestEyeShot(int eye, const std::string& path) {
+  std::lock_guard<std::mutex> lock(g_eyeshot_mutex);
+  g_eyeshot_eye = eye;
+  g_eyeshot_path = path;
+}
+
+void RequestEyePair(const std::string& left_path, const std::string& right_path) {
+  std::lock_guard<std::mutex> lock(g_eyeshot_mutex);
+  g_eyeshot_eye = 0;
+  g_eyeshot_path = left_path;
+  g_eyeshot_pair_right = right_path;
+}
+
 void StartIfEnabled() {
   static std::atomic<bool> started{false};
   if (!REXCVAR_GET(ge_vr_enable)) return;
   bool expected = false;
   if (!started.compare_exchange_strong(expected, true)) return;
   rex::graphics::g_on_host_swap = &OnHostSwap;
+  rex::graphics::g_stereo_clip_x_provider = &StereoClipX;
   std::thread([] {
     VrOutput out;
     out.Run();

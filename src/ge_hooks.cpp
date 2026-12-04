@@ -1390,6 +1390,21 @@ void ge_ctl_thread() {
                      rex::cvar::GetFlagByName(name));
       } else if (line.rfind("shot ", 0) == 0) {
         ge_ctl_shot(line.substr(5));
+#ifdef GE_HAVE_VR
+      } else if (line.rfind("shoteye ", 0) == 0) {
+        // shoteye <eye> <file.ppm>: capture the next frame tagged with that eye.
+        int eye = 0;
+        char path[512] = {};
+        if (std::sscanf(line.c_str() + 8, "%d %511s", &eye, path) == 2) {
+          ge::vr::RequestEyeShot(eye, path);
+        }
+      } else if (line.rfind("shotpair ", 0) == 0) {
+        // shotpair <left.ppm> <right.ppm>: both eyes of the same tick.
+        char lp[512] = {}, rp[512] = {};
+        if (std::sscanf(line.c_str() + 9, "%511s %511s", lp, rp) == 2) {
+          ge::vr::RequestEyePair(lp, rp);
+        }
+#endif
       } else {
         ge_ctl_memory(line);
       }
@@ -1562,46 +1577,6 @@ void ge_vr_fov_override(PPCRegister& player) {
 }
 
 namespace {
-// The local player holds two copies of the camera matrix (row-major 4x4 at
-// +0x00 and +0x40): row 0 = right, row 1 = up, row 2 = forward, row 3 =
-// position. Stereo moves the position along the right axis per render pass.
-struct GeVrCamSave {
-  uint32_t player = 0;
-  float pos[2][3] = {};
-};
-GeVrCamSave g_vr_cam_save;
-
-uint32_t ge_vr_local_player(uint8_t* base) {
-  for (int i = 0; i < 4; ++i) {
-    uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
-    if (p && LD32(base, p + 0x904u) == 0u) return p;
-  }
-  return 0;
-}
-
-void ge_vr_cam_save(uint8_t* base) {
-  g_vr_cam_save.player = ge_vr_local_player(base);
-  if (!g_vr_cam_save.player) return;
-  for (int m = 0; m < 2; ++m) {
-    for (int c = 0; c < 3; ++c) {
-      g_vr_cam_save.pos[m][c] = LDF32(base, g_vr_cam_save.player + m * 0x40u + 0x30u + c * 4u);
-    }
-  }
-}
-
-// Set the camera position to the saved one plus `offset` along the right axis.
-void ge_vr_cam_offset(uint8_t* base, float offset) {
-  const uint32_t p = g_vr_cam_save.player;
-  if (!p) return;
-  for (int m = 0; m < 2; ++m) {
-    const uint32_t mat = p + m * 0x40u;
-    for (int c = 0; c < 3; ++c) {
-      const float right = LDF32(base, mat + 0x00u + c * 4u);
-      STF32(base, mat + 0x30u + c * 4u, g_vr_cam_save.pos[m][c] + right * offset);
-    }
-  }
-}
-
 // Eye of the render pass in progress: -1 mono, 0 left, 1 right.
 std::atomic<int> g_vr_pass_eye{-1};
 
@@ -1609,23 +1584,13 @@ std::atomic<int> g_vr_pass_eye{-1};
 std::atomic<bool> g_vr_second_pass{false};
 }  // namespace
 
-// Right after the render rebuilds the camera matrix (sub_82188B48), move the
-// eye sideways by half the eye separation for this pass. The unshifted
-// position is saved and restored after the stereo pair so game logic that
-// reads the camera matrix later in the tick sees the real one.
-void ge_vr_after_camera() {
-#ifdef GE_HAVE_VR
-  const int eye = g_vr_pass_eye.load(std::memory_order_relaxed);
-  if (eye < 0) return;
-  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
-  ge_vr_cam_save(base);
-  const float h = ge::vr::HalfEyeSeparationGameUnits();
-  ge_vr_cam_offset(base, eye == 0 ? -h : h);
-#endif
+// sub_820AE0D8 returns the render's "skip this frame" flag. In the second
+// (right-eye) pass skip the call and force the flag to 0 so the pass draws.
+bool ge_vr_second_pass_noskip(PPCRegister& r3) {
+  if (!g_vr_second_pass.load(std::memory_order_relaxed)) return false;
+  r3.u64 = 0;
+  return true;
 }
-
-// sub_820AE0D8 advances the animation clock; run it only in the first pass.
-bool ge_vr_skip_anim_tick() { return g_vr_second_pass.load(std::memory_order_relaxed); }
 
 // VR stereo. The main loop calls the frame render (sub_82188D50, which also
 // presents) once per tick at 0x8218A058. During head-tracked play, tag that
@@ -1644,7 +1609,8 @@ void ge_vr_render_pre(PPCRegister& r1) {
 #endif
 }
 
-void ge_vr_render_post(PPCRegister& r1) {
+void ge_vr_render_post(PPCRegister& r1, PPCRegister& r15, PPCRegister& r18, PPCRegister& r28,
+                       PPCRegister& f29, PPCRegister& f31) {
 #ifdef GE_HAVE_VR
   const bool stereo = g_vr_force_fov.load(std::memory_order_relaxed) && ge::vr::StereoWanted();
   if (!stereo) {
@@ -1654,19 +1620,69 @@ void ge_vr_render_post(PPCRegister& r1) {
   }
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   const PPCContext saved = *ctx;
+  ctx->r1.u64 = r1.u64;
+  const uint32_t sp = r1.u32;
+  const uint32_t dev = LD32(base, r28.u32 + 13356u);
+
+  // 1) Present the left eye: the same tail the main loop runs after the render
+  //    (0x8218A05C..0x8218A0F4), minus sub_820AE0D8 (the animation tick), whose
+  //    "skip the clear" result we take as false.
+  sub_8209E1C0(*ctx, base);
+  if (ctx->r3.u32 & 2u) {
+    ctx->r3.u64 = dev;
+    sub_82195588(*ctx, base);
+    const uint64_t r31v = ctx->r3.u64;
+    ctx->r3.u64 = dev;
+    ctx->r4.u64 = 0;
+    sub_82195F68(*ctx, base);
+    ctx->r3.u64 = dev;
+    sub_821996F0(*ctx, base);
+    for (uint32_t o = 192; o <= 204; o += 4) STF32(base, sp + o, static_cast<float>(f31.f64));
+    ctx->r10.u64 = sp + 192u;
+    ctx->r6.u64 = LD32(base, r15.u32 - 31548u);
+    ctx->r9.u64 = 0;
+    ctx->r3.u64 = dev;
+    ctx->r8.u64 = 0;
+    ctx->f1.f64 = f29.f64;
+    ctx->r7.u64 = 0;
+    ST32(base, sp + 100u, r18.u32);
+    ctx->r5.u64 = 0;
+    ST32(base, sp + 92u, r18.u32);
+    ctx->r4.u64 = 256;
+    sub_82197C48(*ctx, base);  // clear for the next render
+    ctx->r5.u64 = 0;
+    ctx->r4.u64 = LD32(base, r15.u32 - 31548u);
+    ctx->r3.u64 = dev;
+    sub_821996F8(*ctx, base);  // present (tagged as the left eye)
+    ctx->r4.u64 = r31v;
+    ctx->r3.u64 = dev;
+    sub_82195F68(*ctx, base);
+  }
+
+  // 2) Render the right eye. The main loop's own tail presents it, so the
+  //    right-eye tag stays set until the next tick's pre hook.
   ge::vr::SetRenderEye(1);
   g_vr_pass_eye.store(1, std::memory_order_relaxed);
   ctx->r1.u64 = r1.u64;
-  ctx->r3.u64 = static_cast<uint64_t>(r1.u32 + 208u);  // same argument as the original call
+  // Per-frame setup the main loop runs right before its render call
+  // (0x8218A03C..0x8218A050: li r6,255; li r5,0; li r4,0; li r3,0; then these
+  // two calls). Without it the second render draws into a surface that is no
+  // longer set up and the presented right-eye frame is black.
+  ctx->r3.u64 = 0;
+  ctx->r4.u64 = 0;
+  ctx->r5.u64 = 0;
+  ctx->r6.u64 = 255;
+  sub_8238D668(*ctx, base);
+  sub_8238D4E8(*ctx, base);
+  ctx->r1.u64 = r1.u64;
+  ctx->r3.u64 = static_cast<uint64_t>(sp + 208u);  // same argument as the original call
   g_vr_second_pass.store(true, std::memory_order_relaxed);
   sub_82188D50(*ctx, base);
   g_vr_second_pass.store(false, std::memory_order_relaxed);
-  ge_vr_cam_offset(base, 0.f);  // back to the real (saved) camera position
   g_vr_pass_eye.store(-1, std::memory_order_relaxed);
   *ctx = saved;
-  ge::vr::SetRenderEye(-1);
 #else
-  (void)r1;
+  (void)r1; (void)r15; (void)r18; (void)r28; (void)f29; (void)f31;
 #endif
 }
 
