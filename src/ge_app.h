@@ -68,6 +68,20 @@ class GeApp : public rex::ReXApp {
     // it is never written here (writing default==default is a no-op anyway).
   }
 
+#ifdef GE_HAVE_VR
+  // Runs after the config file and command line are read, before the render
+  // backend is chosen. The VR output (stereo replay, eye offset, HUD shift,
+  // GPU frame sharing) exists only in the Vulkan backend, and on Windows
+  // gpu=auto picks D3D12 on NVIDIA, so use Vulkan whenever VR is enabled.
+  // (Linux always uses Vulkan.)
+  void OnPostInitLogging() override {
+    if (rex::cvar::GetFlagByName("ge_vr_enable") == "true" &&
+        rex::cvar::GetFlagByName("gpu") != "vulkan") {
+      rex::cvar::SetFlagByName("gpu", "vulkan");
+    }
+  }
+#endif
+
   // Register the ESC pause-menu keybind and create the always-on Post-FX
   // filter overlay once the ImGui drawer exists.
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {

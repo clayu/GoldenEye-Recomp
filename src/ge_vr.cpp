@@ -11,6 +11,17 @@
 
 #include "ge_vr.h"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <utility>
 #include <deque>
@@ -20,7 +31,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#include <unistd.h>
+#endif
 #include <thread>
 #include <vector>
 #include <filesystem>
@@ -39,6 +53,34 @@
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#if defined(_WIN32)
+#include <vulkan/vulkan_win32.h>
+#endif
+
+// GPU frame sharing between the game's Vulkan device and the headset's uses
+// exported memory and a timeline semaphore: Win32 handles on Windows, file
+// descriptors elsewhere.
+namespace {
+#if defined(_WIN32)
+using ShareHandle = HANDLE;
+constexpr ShareHandle kNoShareHandle = nullptr;
+constexpr VkExternalMemoryHandleTypeFlagBits kShareMemHandle =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+constexpr VkExternalSemaphoreHandleTypeFlagBits kShareSemHandle =
+    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+constexpr const char* kShareMemExt = "VK_KHR_external_memory_win32";
+constexpr const char* kShareSemExt = "VK_KHR_external_semaphore_win32";
+#else
+using ShareHandle = int;
+constexpr ShareHandle kNoShareHandle = -1;
+constexpr VkExternalMemoryHandleTypeFlagBits kShareMemHandle =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+constexpr VkExternalSemaphoreHandleTypeFlagBits kShareSemHandle =
+    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+constexpr const char* kShareMemExt = "VK_KHR_external_memory_fd";
+constexpr const char* kShareSemExt = "VK_KHR_external_semaphore_fd";
+#endif
+}  // namespace
 
 #include <rex/cvar.h>
 #include <rex/graphics/command_processor.h>
@@ -49,7 +91,6 @@
 #include <rex/ui/presenter.h>
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/instance.h>
-#include <unistd.h>
 
 REXCVAR_DEFINE_BOOL(ge_vr_enable, false, "VR", "Output to an OpenXR headset (restart required)");
 REXCVAR_DEFINE_BOOL(ge_vr_restart, false, "VR",
@@ -133,17 +174,21 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_fov_correction, 1.0, "VR",
 
 // From <rex/ui/vulkan/presenter.h> (not included: it drags in third-party
 // headers the title build doesn't have).
+// Accessor functions, not the hook variables: on Windows the runtime is a DLL,
+// which exports functions but not data.
 namespace rex::ui::vulkan {
-extern void (*g_on_guest_output_refreshed)(const VulkanDevice* device, VkImage image,
-                                           VkFormat format, VkImageLayout layout,
-                                           VkPipelineStageFlags stage, VkAccessFlags access,
-                                           uint32_t width, uint32_t height);
+using GuestOutputRefreshedFn = void (*)(const VulkanDevice* device, VkImage image,
+                                        VkFormat format, VkImageLayout layout,
+                                        VkPipelineStageFlags stage, VkAccessFlags access,
+                                        uint32_t width, uint32_t height);
+void SetGuestOutputRefreshedCallback(GuestOutputRefreshedFn fn);
+bool HasGuestOutputRefreshedCallback();
 }  // namespace rex::ui::vulkan
 
 namespace ge::vr {
 namespace {
 
-// Vulkan loader entry point (libvulkan.so.1, loaded at runtime).
+// Vulkan loader entry point (libvulkan.so.1 / vulkan-1.dll, loaded at runtime).
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr_ = nullptr;
 
 // Head pose published by the VR thread (latest located view orientation).
@@ -253,9 +298,10 @@ struct SharedFrame {
 };
 struct ShareExports {
   bool ready = false;
-  int mem_fd[kShareSlots] = {-1, -1, -1, -1};
+  ShareHandle mem_handle[kShareSlots] = {kNoShareHandle, kNoShareHandle, kNoShareHandle,
+                                        kNoShareHandle};
   VkDeviceSize mem_size[kShareSlots] = {};
-  int sem_fd = -1;
+  ShareHandle sem_handle = kNoShareHandle;
   uint32_t width = 0, height = 0;
   VkFormat format = VK_FORMAT_UNDEFINED;
   uint64_t generation = 0;
@@ -280,9 +326,14 @@ struct Producer {
   PFN_vkAllocateMemory AllocateMemory = nullptr;
   PFN_vkFreeMemory FreeMemory = nullptr;
   PFN_vkBindImageMemory BindImageMemory = nullptr;
+#if defined(_WIN32)
+  PFN_vkGetMemoryWin32HandleKHR GetMemoryWin32HandleKHR = nullptr;
+  PFN_vkGetSemaphoreWin32HandleKHR GetSemaphoreWin32HandleKHR = nullptr;
+#else
   PFN_vkGetMemoryFdKHR GetMemoryFdKHR = nullptr;
-  PFN_vkCreateSemaphore CreateSemaphore = nullptr;
   PFN_vkGetSemaphoreFdKHR GetSemaphoreFdKHR = nullptr;
+#endif
+  PFN_vkCreateSemaphore CreateSemaphore = nullptr;
   PFN_vkCreateCommandPool CreateCommandPool = nullptr;
   PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
   PFN_vkCreateFence CreateFence = nullptr;
@@ -332,8 +383,13 @@ bool ProducerInit(const rex::ui::vulkan::VulkanDevice* device) {
   p.name = reinterpret_cast<PFN_vk##name>(gdpa(p.dev, "vk" #name)); \
   if (!p.name) { REXLOG_ERROR("GEVR share: missing vk{}", #name); return false; }
   GE_P(CreateImage) GE_P(DestroyImage) GE_P(GetImageMemoryRequirements) GE_P(AllocateMemory)
-  GE_P(FreeMemory) GE_P(BindImageMemory) GE_P(GetMemoryFdKHR) GE_P(CreateSemaphore)
-  GE_P(GetSemaphoreFdKHR) GE_P(CreateCommandPool) GE_P(AllocateCommandBuffers) GE_P(CreateFence)
+  GE_P(FreeMemory) GE_P(BindImageMemory) GE_P(CreateSemaphore)
+#if defined(_WIN32)
+  GE_P(GetMemoryWin32HandleKHR) GE_P(GetSemaphoreWin32HandleKHR)
+#else
+  GE_P(GetMemoryFdKHR) GE_P(GetSemaphoreFdKHR)
+#endif
+  GE_P(CreateCommandPool) GE_P(AllocateCommandBuffers) GE_P(CreateFence)
   GE_P(WaitForFences) GE_P(ResetFences) GE_P(ResetCommandBuffer) GE_P(BeginCommandBuffer)
   GE_P(EndCommandBuffer) GE_P(CmdPipelineBarrier) GE_P(CmdBlitImage) GE_P(QueueSubmit)
   GE_P(CreateBuffer) GE_P(GetBufferMemoryRequirements) GE_P(BindBufferMemory) GE_P(MapMemory)
@@ -353,7 +409,7 @@ bool ProducerInit(const rex::ui::vulkan::VulkanDevice* device) {
     if (p.CreateFence(p.dev, &fci, nullptr, &p.fence[i]) != VK_SUCCESS) return false;
   }
   VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
-  esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+  esci.handleTypes = kShareSemHandle;
   VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
   stci.pNext = &esci;
   stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -361,14 +417,21 @@ bool ProducerInit(const rex::ui::vulkan::VulkanDevice* device) {
   VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
   sci.pNext = &stci;
   if (p.CreateSemaphore(p.dev, &sci, nullptr, &p.timeline) != VK_SUCCESS) return false;
+  ShareHandle sem_handle = kNoShareHandle;
+#if defined(_WIN32)
+  VkSemaphoreGetWin32HandleInfoKHR sghi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+  sghi.semaphore = p.timeline;
+  sghi.handleType = kShareSemHandle;
+  if (p.GetSemaphoreWin32HandleKHR(p.dev, &sghi, &sem_handle) != VK_SUCCESS) return false;
+#else
   VkSemaphoreGetFdInfoKHR sgfi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
   sgfi.semaphore = p.timeline;
-  sgfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-  int sem_fd = -1;
-  if (p.GetSemaphoreFdKHR(p.dev, &sgfi, &sem_fd) != VK_SUCCESS) return false;
+  sgfi.handleType = kShareSemHandle;
+  if (p.GetSemaphoreFdKHR(p.dev, &sgfi, &sem_handle) != VK_SUCCESS) return false;
+#endif
   {
     std::lock_guard<std::mutex> lock(g_share_mutex);
-    g_share_exports.sem_fd = sem_fd;
+    g_share_exports.sem_handle = sem_handle;
   }
   p.ready = true;
   REXLOG_INFO("GEVR share: producer ready");
@@ -394,7 +457,7 @@ bool ProducerCreateImages(uint32_t w, uint32_t h) {
   ShareExports ex;
   for (int i = 0; i < kShareSlots; ++i) {
     VkExternalMemoryImageCreateInfo emici{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
-    emici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    emici.handleTypes = kShareMemHandle;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.pNext = &emici;
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -422,17 +485,24 @@ bool ProducerCreateImages(uint32_t w, uint32_t h) {
     mdai.image = p.img[i];
     VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
     emai.pNext = &mdai;
-    emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    emai.handleTypes = kShareMemHandle;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.pNext = &emai;
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = type;
     if (p.AllocateMemory(p.dev, &mai, nullptr, &p.mem[i]) != VK_SUCCESS) return false;
     if (p.BindImageMemory(p.dev, p.img[i], p.mem[i], 0) != VK_SUCCESS) return false;
+#if defined(_WIN32)
+    VkMemoryGetWin32HandleInfoKHR mghi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+    mghi.memory = p.mem[i];
+    mghi.handleType = kShareMemHandle;
+    if (p.GetMemoryWin32HandleKHR(p.dev, &mghi, &ex.mem_handle[i]) != VK_SUCCESS) return false;
+#else
     VkMemoryGetFdInfoKHR mgfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
     mgfi.memory = p.mem[i];
-    mgfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    if (p.GetMemoryFdKHR(p.dev, &mgfi, &ex.mem_fd[i]) != VK_SUCCESS) return false;
+    mgfi.handleType = kShareMemHandle;
+    if (p.GetMemoryFdKHR(p.dev, &mgfi, &ex.mem_handle[i]) != VK_SUCCESS) return false;
+#endif
     ex.mem_size[i] = mr.size;
   }
   p.width = w;
@@ -440,7 +510,7 @@ bool ProducerCreateImages(uint32_t w, uint32_t h) {
   p.format = fmt;
   ++p.generation;
   std::lock_guard<std::mutex> lock(g_share_mutex);
-  ex.sem_fd = g_share_exports.sem_fd;
+  ex.sem_handle = g_share_exports.sem_handle;
   ex.width = w;
   ex.height = h;
   ex.format = fmt;
@@ -750,7 +820,7 @@ void OnGuestOutputRefreshed(const rex::ui::vulkan::VulkanDevice* device, VkImage
   // State of this frame: for the guest swap it is the queue front (popped
   // right after the refresh); for the replayed right eye it is the state
   // popped by the left eye's present.
-  const int present_eye = rex::graphics::g_stereo_present_eye.load(std::memory_order_relaxed);
+  const int present_eye = rex::graphics::GetStereoPresentEye();
   RenderState st;
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -903,7 +973,7 @@ XrQuaternionf YawPitchToQuat(float yaw_deg, float pitch_deg) {
 }
 
 
-// --- Vulkan entry points, loaded at runtime from libvulkan.so.1 --------------
+// --- Vulkan entry points, loaded at runtime from the Vulkan loader ------------
 // The SDK builds with its own Vulkan loading setup, so this module resolves
 // everything it uses itself instead of relying on linked prototypes.
 #define GE_VK_FUNCS(X)                       \
@@ -938,10 +1008,17 @@ GE_VK_DEVICE_FUNCS(GE_DECL)
 #undef GE_DECL
 
 bool LoadVulkanLoader() {
+#if defined(_WIN32)
+  HMODULE lib = LoadLibraryA("vulkan-1.dll");
+  if (!lib) return false;
+  vkGetInstanceProcAddr_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+      reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr")));
+#else
   void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
   if (!lib) return false;
   vkGetInstanceProcAddr_ =
       reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+#endif
   return vkGetInstanceProcAddr_ != nullptr;
 }
 
@@ -966,7 +1043,7 @@ class VrOutput {
   // not connected...); true once a session ran and ended.
   bool Run(bool log_failure) {
     if (!LoadVulkanLoader()) {
-      if (log_failure) REXLOG_ERROR("GEVR: libvulkan.so.1 not found");
+      if (log_failure) REXLOG_ERROR("GEVR: Vulkan loader not found");
       return false;
     }
     if (!InitXr() || !InitVulkan() || !InitSession()) {
@@ -1109,9 +1186,9 @@ class VrOutput {
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    // GPU frame sharing with the game's device needs fd-based external memory
-    // and semaphores plus timeline semaphores.
-    const char* share_exts[] = {"VK_KHR_external_memory_fd", "VK_KHR_external_semaphore_fd"};
+    // GPU frame sharing with the game's device needs external memory and
+    // semaphores (Win32 handles or fds) plus timeline semaphores.
+    const char* share_exts[] = {kShareMemExt, kShareSemExt};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     {
       uint32_t n = 0;
@@ -1152,8 +1229,16 @@ class VrOutput {
 #define GE_C(name) c_##name = reinterpret_cast<PFN_vk##name>(vkGetDeviceProcAddr_(device_, "vk" #name)); \
   share_supported_ = share_supported_ && c_##name;
       GE_C(CreateImage) GE_C(GetImageMemoryRequirements) GE_C(BindImageMemory)
-      GE_C(CreateSemaphore) GE_C(ImportSemaphoreFdKHR) GE_C(CmdCopyImage)
+      GE_C(CreateSemaphore) GE_C(CmdCopyImage)
 #undef GE_C
+#if defined(_WIN32)
+      c_ImportSemaphoreShare = reinterpret_cast<PFN_vkImportSemaphoreWin32HandleKHR>(
+          vkGetDeviceProcAddr_(device_, "vkImportSemaphoreWin32HandleKHR"));
+#else
+      c_ImportSemaphoreShare = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
+          vkGetDeviceProcAddr_(device_, "vkImportSemaphoreFdKHR"));
+#endif
+      share_supported_ = share_supported_ && c_ImportSemaphoreShare;
     }
 
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1243,12 +1328,12 @@ class VrOutput {
     }
     g_share_format = swap_format_ == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM
                                                               : VK_FORMAT_R8G8B8A8_UNORM;
-    if (share_supported_ && rex::ui::vulkan::g_external_image_sharing_supported) {
-      rex::ui::vulkan::g_on_guest_output_refreshed = &OnGuestOutputRefreshed;
+    if (share_supported_ && rex::ui::vulkan::IsExternalImageSharingSupported()) {
+      rex::ui::vulkan::SetGuestOutputRefreshedCallback(&OnGuestOutputRefreshed);
       REXLOG_INFO("GEVR: GPU frame sharing enabled");
     } else {
       REXLOG_INFO("GEVR: GPU frame sharing unavailable (vr={}, game={}); using CPU capture",
-                  share_supported_, rex::ui::vulkan::g_external_image_sharing_supported);
+                  share_supported_, rex::ui::vulkan::IsExternalImageSharingSupported());
     }
     return true;
   }
@@ -1415,7 +1500,7 @@ class VrOutput {
 
   // ------------------------------------------------- GPU frame sharing (in) --
   bool ShareActive() const {
-    return rex::ui::vulkan::g_on_guest_output_refreshed != nullptr && !g_share_failed.load();
+    return rex::ui::vulkan::HasGuestOutputRefreshedCallback() && !g_share_failed.load();
   }
 
   bool ImportShared(const ShareExports& ex) {
@@ -1423,7 +1508,7 @@ class VrOutput {
     vkGetPhysicalDeviceMemoryProperties_(phys_, &mp);
     for (int i = 0; i < kShareSlots; ++i) {
       VkExternalMemoryImageCreateInfo emici{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
-      emici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+      emici.handleTypes = kShareMemHandle;
       VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
       ici.pNext = &emici;
       ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1449,10 +1534,18 @@ class VrOutput {
       if (type == UINT32_MAX) return false;
       VkMemoryDedicatedAllocateInfo mdai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
       mdai.image = shared_img_[i];
+#if defined(_WIN32)
+      // Importing an opaque Win32 handle does not take ownership of it.
+      VkImportMemoryWin32HandleInfoKHR imfi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
+      imfi.pNext = &mdai;
+      imfi.handleType = kShareMemHandle;
+      imfi.handle = ex.mem_handle[i];
+#else
       VkImportMemoryFdInfoKHR imfi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
       imfi.pNext = &mdai;
-      imfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-      imfi.fd = dup(ex.mem_fd[i]);  // the import takes ownership of the fd
+      imfi.handleType = kShareMemHandle;
+      imfi.fd = dup(ex.mem_handle[i]);  // the import takes ownership of the fd
+#endif
       VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
       mai.pNext = &imfi;
       mai.allocationSize = ex.mem_size[i];
@@ -1467,11 +1560,19 @@ class VrOutput {
       VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
       sci.pNext = &stci;
       if (c_CreateSemaphore(device_, &sci, nullptr, &shared_sem_) != VK_SUCCESS) return false;
+#if defined(_WIN32)
+      VkImportSemaphoreWin32HandleInfoKHR isfi{
+          VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR};
+      isfi.semaphore = shared_sem_;
+      isfi.handleType = kShareSemHandle;
+      isfi.handle = ex.sem_handle;
+#else
       VkImportSemaphoreFdInfoKHR isfi{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
       isfi.semaphore = shared_sem_;
-      isfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-      isfi.fd = dup(ex.sem_fd);
-      if (c_ImportSemaphoreFdKHR(device_, &isfi) != VK_SUCCESS) return false;
+      isfi.handleType = kShareSemHandle;
+      isfi.fd = dup(ex.sem_handle);
+#endif
+      if (c_ImportSemaphoreShare(device_, &isfi) != VK_SUCCESS) return false;
     }
     shared_generation_ = ex.generation;
     REXLOG_INFO("GEVR share: imported {}x{} shared images", ex.width, ex.height);
@@ -1742,7 +1843,12 @@ class VrOutput {
   bool LoadMsgFont() {
     if (msg_font_tried_) return !msg_font_data_.empty();
     msg_font_tried_ = true;
-    for (const char* f : {"/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+    for (const char* f : {
+#if defined(_WIN32)
+                          "C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/lucon.ttf",
+                          "C:/Windows/Fonts/cour.ttf",
+#endif
+                          "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
                           "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
                           "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
                           "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf"}) {
@@ -2470,7 +2576,11 @@ class VrOutput {
   PFN_vkGetImageMemoryRequirements c_GetImageMemoryRequirements = nullptr;
   PFN_vkBindImageMemory c_BindImageMemory = nullptr;
   PFN_vkCreateSemaphore c_CreateSemaphore = nullptr;
-  PFN_vkImportSemaphoreFdKHR c_ImportSemaphoreFdKHR = nullptr;
+#if defined(_WIN32)
+  PFN_vkImportSemaphoreWin32HandleKHR c_ImportSemaphoreShare = nullptr;
+#else
+  PFN_vkImportSemaphoreFdKHR c_ImportSemaphoreShare = nullptr;
+#endif
   PFN_vkCmdCopyImage c_CmdCopyImage = nullptr;
   VkImage shared_img_[kShareSlots] = {};
   VkSemaphore shared_sem_ = VK_NULL_HANDLE;
@@ -2585,9 +2695,8 @@ void SetTickCrosshair(bool valid, float x, float y) {
 void SetStereoReplay(bool immersive) {
   // ge_vr_replay_test: replay even without head-tracked play (desktop
   // measurements of the replay cost; the desktop window shows the right eye).
-  rex::graphics::g_stereo_replay_enabled.store(
-      (immersive || REXCVAR_GET(ge_vr_replay_test)) && REXCVAR_GET(ge_vr_stereo),
-      std::memory_order_relaxed);
+  rex::graphics::SetStereoReplayEnabled(
+      (immersive || REXCVAR_GET(ge_vr_replay_test)) && REXCVAR_GET(ge_vr_stereo));
 }
 
 
@@ -2624,16 +2733,16 @@ void StartIfEnabled() {
   if (!REXCVAR_GET(ge_vr_enable)) return;
   bool expected = false;
   if (!started.compare_exchange_strong(expected, true)) return;
-  rex::graphics::g_on_host_swap = &OnHostSwap;
-  rex::graphics::g_stereo_clip_x_provider = &StereoClipX;
-  rex::graphics::g_stereo_hud_shrink_provider = [] {
+  rex::graphics::SetHostSwapCallback(&OnHostSwap);
+  rex::graphics::SetStereoClipXProvider(&StereoClipX);
+  rex::graphics::SetStereoHudShrinkProvider([] {
     const float s = static_cast<float>(REXCVAR_GET(ge_vr_hud_scale));
     return std::fmax(0.f, std::fmin(0.9f, 1.f - s));
-  };
+  });
   // Desktop testing without a headset: run the frame-sharing producer (and the
   // depth probe in it) without waiting for a VR session.
-  if (REXCVAR_GET(ge_vr_replay_test) && rex::ui::vulkan::g_external_image_sharing_supported) {
-    rex::ui::vulkan::g_on_guest_output_refreshed = &OnGuestOutputRefreshed;
+  if (REXCVAR_GET(ge_vr_replay_test) && rex::ui::vulkan::IsExternalImageSharingSupported()) {
+    rex::ui::vulkan::SetGuestOutputRefreshedCallback(&OnGuestOutputRefreshed);
   }
   std::thread([] {
     // Supervisor: whenever the session ends (headset slept and the runtime

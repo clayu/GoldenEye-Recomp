@@ -22,9 +22,32 @@ set(GE_SOURCES
     src/ge_ce_patches.cpp
 )
 
-# OpenXR headset output (Linux). Built only when the OpenXR loader is found.
+# OpenXR headset output. Linux uses the system OpenXR loader (openxr-devel)
+# and is built only when it is found. Windows has no system package, so the
+# Khronos OpenXR SDK's loader is downloaded and built (pinned release).
 find_package(OpenXR CONFIG QUIET)
-if(OpenXR_FOUND AND UNIX)
+if(WIN32 AND NOT OpenXR_FOUND AND NOT GE_NO_VR)
+    include(FetchContent)
+    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(BUILD_CONFORMANCE_TESTS OFF CACHE BOOL "" FORCE)
+    set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)
+    set(BUILD_SDK_TESTS OFF CACHE BOOL "" FORCE)
+    set(DYNAMIC_LOADER ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(openxr_sdk
+        URL https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.65.tar.gz
+        URL_HASH SHA256=27aa797baf680c5f836b6138e78e59e2f72d6becfef6d4587ed9a57756d6d3b3)
+    FetchContent_MakeAvailable(openxr_sdk)
+    # The loader adds its export list (.def) only for MSVC itself; with Clang's
+    # GNU-style driver the DLL would export nothing. Add it here.
+    if(TARGET openxr_loader AND NOT MSVC)
+        target_link_options(openxr_loader PRIVATE
+            "LINKER:/DEF:${openxr_sdk_SOURCE_DIR}/src/loader/openxr-loader.def")
+    endif()
+    if(TARGET OpenXR::openxr_loader)
+        set(OpenXR_FOUND TRUE)
+    endif()
+endif()
+if(OpenXR_FOUND AND (UNIX OR WIN32))
     list(APPEND GE_SOURCES src/ge_vr.cpp)
 endif()
 
@@ -46,9 +69,15 @@ set_target_properties(ge PROPERTIES OUTPUT_NAME "GoldenEye")
 
 rexglue_setup_target(ge)
 
-if(OpenXR_FOUND AND UNIX)
+if(OpenXR_FOUND AND (UNIX OR WIN32))
     target_compile_definitions(ge PRIVATE GE_HAVE_VR=1)
     target_link_libraries(ge PRIVATE OpenXR::openxr_loader ${CMAKE_DL_LIBS})
+    if(WIN32 AND TARGET openxr_loader)
+        # The downloaded loader is a DLL: put it next to GoldenEye.exe.
+        add_custom_command(TARGET ge POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:openxr_loader> $<TARGET_FILE_DIR:ge>)
+    endif()
 endif()
 
 # When building against the SDK source tree (REXSDK_DIR), ImGui's headers and
