@@ -80,10 +80,10 @@ REXCVAR_DEFINE_DOUBLE(ge_vr_world_scale, 28.0, "VR",
 REXCVAR_DEFINE_BOOL(ge_vr_motion_aim, true, "VR",
                     "Aim the gun with the right controller instead of the view centre");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_fov, 0.0, "VR",
-                      "Vertical FOV (degrees) the game uses to turn the crosshair into a shot "
-                      "direction; 0 = the rendered FOV. Tune if shots under/overshoot the reticle");
-REXCVAR_DEFINE_DOUBLE(ge_vr_aim_aspect, 1.7777778, "VR",
-                      "Aspect ratio the game uses for the shot direction (16:9 = 1.778, 4:3 = 1.333)");
+                      "Override the vertical FOV (degrees) the game uses to turn the crosshair into "
+                      "a shot direction; 0 = read it from the game's camera (normally 60)");
+REXCVAR_DEFINE_DOUBLE(ge_vr_aim_aspect, 0.0, "VR",
+                      "Override the aspect the game uses for the shot direction; 0 = from its camera");
 REXCVAR_DEFINE_BOOL(ge_vr_aim_flip_y, false, "VR", "Reverse the vertical motion-aim direction");
 REXCVAR_DEFINE_DOUBLE(ge_vr_aim_pitch_offset, 0.0, "VR",
                       "Tilt (degrees, + = up) added to the controller's aim ray");

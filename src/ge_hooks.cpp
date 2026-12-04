@@ -1546,22 +1546,37 @@ void ge_vr_head_camera(uint8_t* base) {
     // Reticle: where the hand points, in the rendered view's screen terms.
     const float tan_v = std::tan(0.5f * fov * kDeg2Rad);
     const float tan_h = tan_v * (16.f / 9.f);
-    const float vis_x = clamp1(tx / tan_h), vis_y = clamp1(ty / tan_v);
     // Game crosshair/gun: the game turns these into a shot direction with
     // its own FOV/aspect (ge_vr_aim_fov / ge_vr_aim_aspect), which can differ
     // from the rendered one; scale so the shot goes where the hand points.
     // Screen-normalised: +X = right; +Y = down (ge_vr_aim_flip_y reverses).
-    const float aim_fov = ge::vr::AimFovV() > 0.f ? ge::vr::AimFovV() : fov;
+    //
+    // The shot (sub_820A49A0: crosshair pixel +10A0/+10A4 plus spread) is
+    // unprojected with the game camera (struct at *0x8272D54C: +8 vertical
+    // FOV, +12 aspect), which keeps the game's own FOV (60, or the zoom FOV)
+    // even though the image is rendered at the headset FOV. Read it live;
+    // the last sane value covers a moment when it holds the VR FOV.
+    static float s_cam_fov = 60.f, s_cam_aspect = 16.f / 9.f;
+    if (const uint32_t cam = LD32(base, 0x8272D54Cu)) {
+      const float cf = LDF32(base, cam + 8u), ca = LDF32(base, cam + 12u);
+      if (cf > 1.f && cf < 170.f && std::fabs(cf - fov) > 0.01f) s_cam_fov = cf;
+      if (ca > 0.5f && ca < 4.f) s_cam_aspect = ca;
+    }
+    const float aim_fov = ge::vr::AimFovV() > 0.f ? ge::vr::AimFovV() : s_cam_fov;
+    const float aim_aspect = ge::vr::AimAspect() > 0.f ? ge::vr::AimAspect() : s_cam_aspect;
     const float aim_tan_v = std::tan(0.5f * aim_fov * kDeg2Rad);
-    const float aim_tan_h = aim_tan_v * ge::vr::AimAspect();
+    const float aim_tan_h = aim_tan_v * aim_aspect;
     const float cx = clamp1(tx / aim_tan_h);
     float cy = clamp1(ty / aim_tan_v);
+    // If the game's crosshair is pinned at its screen edge, show the reticle
+    // where the shot will really go, not where the hand points.
+    const float shot_x = cx * aim_tan_h / tan_h, shot_y = cy * aim_tan_v / tan_v;
     if (ge::vr::AimFlipY()) cy = -cy;
     STF32(base, player + 0x10A8u, cx);
     STF32(base, player + 0x10ACu, cy);
     STF32(base, player + 0x10BCu, cx);
     STF32(base, player + 0x10C0u, cy);
-    ge::vr::SetTickCrosshair(true, vis_x, vis_y);
+    ge::vr::SetTickCrosshair(true, shot_x, shot_y);
   }
 }
 }  // namespace
