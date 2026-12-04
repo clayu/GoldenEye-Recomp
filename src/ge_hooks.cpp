@@ -1515,6 +1515,28 @@ void ge_vr_head_camera(uint8_t* base) {
       }
     }
   }
+  // Head-tracked play writes the headset FOV into the game's current, start
+  // and target FOV (+126C/+1270/+1274); the game keeps easing toward the
+  // target afterwards, so the watch, pause menu and cutscenes stayed at the
+  // wide VR FOV. Save the game's own values on entry, restore them on exit.
+  {
+    static bool fov_saved = false;
+    static float saved_fov[3] = {60.f, 60.f, 60.f};
+    if (immersive && !fov_saved && player) {
+      const float vr_fov = ge::vr::ImmersiveFov();
+      for (int i = 0; i < 3; ++i) {
+        const float f = LDF32(base, player + GE_VR_OFF_FOV + 4u * i);
+        // A value still equal to the VR FOV is our own leftover, not the game's.
+        saved_fov[i] = (f > 1.f && f < 170.f && std::fabs(f - vr_fov) > 0.01f) ? f : 60.f;
+      }
+      fov_saved = true;
+    } else if (!immersive && fov_saved) {
+      if (player && LD32(base, player + 0xAECu) != 0xCCCCCCCCu) {
+        for (int i = 0; i < 3; ++i) STF32(base, player + GE_VR_OFF_FOV + 4u * i, saved_fov[i]);
+      }
+      fov_saved = false;
+    }
+  }
   if (!immersive) {
     have_prev = false;
     g_vr_aim_loop_reset = true;
