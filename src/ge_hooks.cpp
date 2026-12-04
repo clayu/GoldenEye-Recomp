@@ -1446,12 +1446,10 @@ void ge_start_ctl_once() {
 // is left alone and the VR output falls back to the virtual screen.
 namespace {
 constexpr uint32_t GE_VR_OFF_FOV = 0x126Cu;  // vertical FOV in degrees (default 60)
-float g_vr_written_yaw = 0.f;
 // Set each tick by ge_vr_head_camera: whether the head drives the camera, and
 // the FOV to force.
 std::atomic<bool> g_vr_force_fov{false};
 std::atomic<float> g_vr_fov_value{60.f};
-inline void ge_vr_note_written(float yaw) { g_vr_written_yaw = yaw; }
 void ge_vr_head_camera(uint8_t* base) {
   static bool have_prev = false;
   static float prev_yaw = 0.f;
@@ -1473,7 +1471,7 @@ void ge_vr_head_camera(uint8_t* base) {
   {
     // Diagnostic: log every switch in/out of head-tracked mode and why.
     static int last = -1;
-    if (last != int(immersive)) {
+    if (last != int(immersive) && rex::cvar::GetFlagByName("ge_vr_debug_log") == "true") {
       REXKRNL_INFO("GEVRMODE immersive={} player={:08X} aec={:08X} pause={} ctl80={} watch={}",
                    immersive, player, player ? LD32(base, player + 0xAECu) : 0u,
                    LD32(base, 0x82F1E70Cu), player ? LD32(base, player + 0x80u) : 0u,
@@ -1511,28 +1509,6 @@ void ge_vr_head_camera(uint8_t* base) {
   }
   // Game yaw grows when turning right; OpenXR yaw grows when turning left.
   float cam_x = LDF32(base, player + 0x254u);
-  {
-    // Diagnostic: how far did the game move the camera since our last write?
-    // (Yaw also moves with the right stick; pitch should only move if the game
-    // itself eases it.)
-    static float last_x = 0, last_y = 0, max_dy = 0, max_dx = 0;
-    static int n = 0;
-    static auto t0 = std::chrono::steady_clock::now();
-    if (have_prev) {
-      max_dx = std::fmax(max_dx, std::fabs(cam_x - g_vr_written_yaw));
-      max_dy = std::fmax(max_dy, std::fabs(LDF32(base, player + 0x264u) - last_y));
-      ++n;
-    }
-    auto now = std::chrono::steady_clock::now();
-    if (now - t0 > std::chrono::seconds(2)) {
-      REXKRNL_INFO("GEVRCAM ticks={} game-side max dyaw={:.3f} dpitch={:.3f}", n, max_dx, max_dy);
-      t0 = now;
-      n = 0;
-      max_dx = max_dy = 0;
-    }
-    (void)last_x;
-    last_y = pitch - ge::vr::ReclineDeg();
-  }
   if (have_prev) {
     float d = yaw - prev_yaw;
     if (d > 180.f) d -= 360.f;
@@ -1543,7 +1519,6 @@ void ge_vr_head_camera(uint8_t* base) {
   have_prev = true;
   STF32(base, player + 0x254u, cam_x);
   STF32(base, player + 0x264u, pitch - ge::vr::ReclineDeg());
-  ge_vr_note_written(cam_x);
   // The game eases the current FOV (+126C) from a start (+1270) to a target
   // (+1274) during zoom and then settles on the target, so set all three or
   // the game pulls the view back to its own value.
