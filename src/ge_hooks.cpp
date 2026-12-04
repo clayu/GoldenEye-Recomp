@@ -27,6 +27,7 @@
 #include "ge_vr.h"
 #include <rex/system/xthread.h>
 #include <rex/system/kernel_state.h>
+#include <cmath>
 #include <cstdio>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -563,6 +564,25 @@ void ge_diag_vdswap(PPCRegister& r31, PPCRegister& r30) {
   uint32_t cpc = cpp ? cpp->counter() : 0;
   g_present_cpcnt.store(cpc, std::memory_order_relaxed);
   g_present_tb.store((uint32_t)REX_QUERY_TIMEBASE(), std::memory_order_relaxed);
+#ifdef GE_HAVE_VR
+  {
+    uint8_t* membase = rex::system::kernel_state()->memory()->virtual_membase();
+    // Declare the FOV and pitch the frame was actually rendered with: the game
+    // may override our FOV, and it clamps pitch (about -40 deg looking down).
+    float actual_fov = 0.f, actual_pitch = 0.f;
+    bool have_pitch = false;
+    for (int i = 0; i < 4; ++i) {
+      uint32_t p = LD32(membase, 0x82F1FA98u + i * 4u);
+      if (p && LD32(membase, p + 0x904u) == 0u) {
+        actual_fov = LDF32(membase, p + 0x126Cu);
+        actual_pitch = LDF32(membase, p + 0x264u);
+        have_pitch = true;
+        break;
+      }
+    }
+    ge::vr::OnGuestSwap(actual_fov, have_pitch, actual_pitch);
+  }
+#endif
 
   static uint32_t n = 0;                       // throttled fps heartbeat
   if ((n++ & 0x3F) == 0)
@@ -1268,6 +1288,63 @@ void ge_ctl_shot(const std::string& path) {
   REXKRNL_INFO("GECTL shot {}x{} -> {}", img.width, img.height, path);
 }
 
+// Memory inspection (reverse-engineering aid). Offsets/addresses are hex.
+//   peek  <addr> <count>        log <count> words at a guest address
+//   peekp <off> <count>         log <count> floats from the local player struct
+//   scanp <off_lo> <off_hi> <value> <tolerance>
+//                               log player-struct offsets whose float is close
+//   pokep <off> <value>         write a float into the player struct
+uint32_t ge_ctl_player(uint8_t* base) {
+  for (int i = 0; i < 4; ++i) {
+    uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
+    if (p && LD32(base, p + 0x904u) == 0u) return p;
+  }
+  return 0;
+}
+
+void ge_ctl_memory(const std::string& line) {
+  auto* ks = rex::system::kernel_state();
+  if (!ks) return;
+  uint8_t* base = ks->memory()->virtual_membase();
+  char cmd[16] = {};
+  unsigned a = 0, b = 0;
+  float v = 0, tol = 0;
+  if (std::sscanf(line.c_str(), "%15s", cmd) != 1) return;
+  const std::string c = cmd;
+  const uint32_t player = ge_ctl_player(base);
+  if (c == "peek" && std::sscanf(line.c_str(), "%*s %x %u", &a, &b) == 2) {
+    std::string out;
+    for (unsigned i = 0; i < b && i < 64; ++i) {
+      uint32_t w = LD32(base, a + i * 4);
+      float f;
+      std::memcpy(&f, &w, 4);
+      out += fmt::format(" {:08X}({:g})", w, f);
+    }
+    REXKRNL_INFO("GECTL peek {:08X}:{}", a, out);
+  } else if (c == "peekp" && player && std::sscanf(line.c_str(), "%*s %x %u", &a, &b) == 2) {
+    std::string out;
+    for (unsigned i = 0; i < b && i < 64; ++i) {
+      out += fmt::format(" +{:X}={:g}", a + i * 4, LDF32(base, player + a + i * 4));
+    }
+    REXKRNL_INFO("GECTL peekp player={:08X}:{}", player, out);
+  } else if (c == "scanp" && player &&
+             std::sscanf(line.c_str(), "%*s %x %x %f %f", &a, &b, &v, &tol) == 4) {
+    std::string out;
+    int hits = 0;
+    for (unsigned off = a & ~3u; off < b && hits < 80; off += 4) {
+      float f = LDF32(base, player + off);
+      if (std::fabs(f - v) <= tol) {
+        out += fmt::format(" +{:X}={:g}", off, f);
+        ++hits;
+      }
+    }
+    REXKRNL_INFO("GECTL scanp {}+-{} in [{:X},{:X}):{}", v, tol, a, b, out);
+  } else if (c == "pokep" && player && std::sscanf(line.c_str(), "%*s %x %f", &a, &v) == 2) {
+    STF32(base, player + a, v);
+    REXKRNL_INFO("GECTL pokep +{:X}={:g}", a, v);
+  }
+}
+
 void ge_ctl_thread() {
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -1295,6 +1372,8 @@ void ge_ctl_thread() {
                      rex::cvar::GetFlagByName(name));
       } else if (line.rfind("shot ", 0) == 0) {
         ge_ctl_shot(line.substr(5));
+      } else {
+        ge_ctl_memory(line);
       }
     }
   }
@@ -1307,12 +1386,172 @@ void ge_start_ctl_once() {
 }
 }  // namespace
 
+#ifdef GE_HAVE_VR
+// Head tracking -> game camera, once per tick. Yaw is applied as a delta so the
+// right stick still turns the body; pitch is absolute. The FOV is widened to
+// roughly the headset's. Outside gameplay (cutscenes, watch, pause) the camera
+// is left alone and the VR output falls back to the virtual screen.
+namespace {
+constexpr uint32_t GE_VR_OFF_FOV = 0x126Cu;  // vertical FOV in degrees (default 60)
+float g_vr_written_yaw = 0.f;
+// Set each tick by ge_vr_head_camera: whether the head drives the camera, and
+// the FOV to force.
+std::atomic<bool> g_vr_force_fov{false};
+std::atomic<float> g_vr_fov_value{60.f};
+inline void ge_vr_note_written(float yaw) { g_vr_written_yaw = yaw; }
+void ge_vr_head_camera(uint8_t* base) {
+  static bool have_prev = false;
+  static float prev_yaw = 0.f;
+  float yaw = 0, pitch = 0, roll = 0;
+  uint32_t player = 0;
+  for (int i = 0; i < 4; ++i) {
+    uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
+    if (p && LD32(base, p + 0x904u) == 0u) { player = p; break; }
+  }
+  // In the boot intro, menus and while loading, the player pointer refers to
+  // uninitialised memory (0xCCCCCCCC fill) whose flags all read 0; +AEC holds
+  // that fill until the level's player is set up.
+  const bool gameplay = player && LD32(base, player + 0xAECu) != 0xCCCCCCCCu &&
+                        LD32(base, 0x82F1E70Cu) == 0 &&             // not paused
+                        LD32(base, player + 0x80u) == 0 &&          // not in a cutscene
+                        LD32(base, player + 0x2E8u) == 0;           // watch not up
+  const bool immersive = ge::vr::ImmersiveWanted() && ge::vr::IsActive() && gameplay &&
+                         ge::vr::GetHeadAngles(yaw, pitch, roll);
+  {
+    // Diagnostic: log every switch in/out of head-tracked mode and why.
+    static int last = -1;
+    if (last != int(immersive)) {
+      REXKRNL_INFO("GEVRMODE immersive={} player={:08X} aec={:08X} pause={} ctl80={} watch={}",
+                   immersive, player, player ? LD32(base, player + 0xAECu) : 0u,
+                   LD32(base, 0x82F1E70Cu), player ? LD32(base, player + 0x80u) : 0u,
+                   player ? LD32(base, player + 0x2E8u) : 0u);
+      last = int(immersive);
+    }
+  }
+  // While the head drives the camera, look-ahead (tilts the camera by itself
+  // on slopes) fights the head pose, so switch it off; auto-aim too unless
+  // ge_vr_auto_aim is set. The player's settings are put back afterwards.
+  {
+    static bool overridden = false;
+    static uint32_t saved_bits = 0;
+    const uint32_t kBits = 0x80u | (ge::vr::AutoAimWanted() ? 0u : 0x10u);  // LookAhead [| AutoAim]
+    const uint32_t sp = LD32(base, 0x83088228u);
+    if (sp) {
+      const uint32_t settings = LD32(base, sp + 0x298u);
+      if (immersive && !overridden) {
+        saved_bits = settings & (0x10u | 0x80u);
+        overridden = true;
+      }
+      if (immersive && (settings & kBits)) ST32(base, sp + 0x298u, settings & ~kBits);
+      if (!immersive && overridden) {
+        ST32(base, sp + 0x298u, (settings & ~(0x10u | 0x80u)) | saved_bits);
+        overridden = false;
+      }
+    }
+  }
+  if (!immersive) {
+    have_prev = false;
+    g_vr_force_fov.store(false, std::memory_order_relaxed);
+    ge::vr::SetTickRenderState(false, 0, 0, 60);
+    return;
+  }
+  // Game yaw grows when turning right; OpenXR yaw grows when turning left.
+  float cam_x = LDF32(base, player + 0x254u);
+  {
+    // Diagnostic: how far did the game move the camera since our last write?
+    // (Yaw also moves with the right stick; pitch should only move if the game
+    // itself eases it.)
+    static float last_x = 0, last_y = 0, max_dy = 0, max_dx = 0;
+    static int n = 0;
+    static auto t0 = std::chrono::steady_clock::now();
+    if (have_prev) {
+      max_dx = std::fmax(max_dx, std::fabs(cam_x - g_vr_written_yaw));
+      max_dy = std::fmax(max_dy, std::fabs(LDF32(base, player + 0x264u) - last_y));
+      ++n;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (now - t0 > std::chrono::seconds(2)) {
+      REXKRNL_INFO("GEVRCAM ticks={} game-side max dyaw={:.3f} dpitch={:.3f}", n, max_dx, max_dy);
+      t0 = now;
+      n = 0;
+      max_dx = max_dy = 0;
+    }
+    (void)last_x;
+    last_y = pitch - ge::vr::ReclineDeg();
+  }
+  if (have_prev) {
+    float d = yaw - prev_yaw;
+    if (d > 180.f) d -= 360.f;
+    if (d < -180.f) d += 360.f;
+    cam_x -= d;
+  }
+  prev_yaw = yaw;
+  have_prev = true;
+  STF32(base, player + 0x254u, cam_x);
+  STF32(base, player + 0x264u, pitch - ge::vr::ReclineDeg());
+  ge_vr_note_written(cam_x);
+  // The game eases the current FOV (+126C) from a start (+1270) to a target
+  // (+1274) during zoom and then settles on the target, so set all three or
+  // the game pulls the view back to its own value.
+  const float fov = ge::vr::ImmersiveFov();
+  g_vr_fov_value.store(fov, std::memory_order_relaxed);
+  g_vr_force_fov.store(true, std::memory_order_relaxed);
+  STF32(base, player + GE_VR_OFF_FOV, fov);
+  STF32(base, player + GE_VR_OFF_FOV + 4, fov);
+  STF32(base, player + GE_VR_OFF_FOV + 8, fov);
+  ge::vr::SetTickRenderState(true, yaw, pitch, fov);
+
+  // Motion aim: put the crosshair and gun where the right hand points,
+  // relative to this tick's view (head yaw, rendered pitch, current FOV).
+  float hand_yaw = 0, hand_pitch = 0;
+  if (ge::vr::GetHandAimAngles(hand_yaw, hand_pitch)) {
+    constexpr float kDeg2Rad = 0.017453292519943295f;
+    const float view_pitch = pitch;  // head pitch in VR terms (recline included)
+    float d_yaw = hand_yaw - yaw;    // + = hand left of view
+    if (d_yaw > 180.f) d_yaw -= 360.f;
+    if (d_yaw < -180.f) d_yaw += 360.f;
+    const float d_pitch = hand_pitch + ge::vr::AimPitchOffset() - view_pitch;  // + = above
+    const float half_v = 0.5f * fov * kDeg2Rad;
+    const float tan_v = std::tan(half_v);
+    const float tan_h = tan_v * (16.f / 9.f);
+    auto clamp1 = [](float v) { return std::fmax(-1.f, std::fmin(1.f, v)); };
+    // Crosshair/gun offsets are screen-normalised: +X = right; +Y = down
+    // (flip with ge_vr_aim_flip_y if the game proves the opposite).
+    const float cx = clamp1(std::tan(-d_yaw * kDeg2Rad) / tan_h);
+    float cy = clamp1(std::tan(-d_pitch * kDeg2Rad) / tan_v);
+    if (ge::vr::AimFlipY()) cy = -cy;
+    STF32(base, player + 0x10A8u, cx);
+    STF32(base, player + 0x10ACu, cy);
+    STF32(base, player + 0x10BCu, cx);
+    STF32(base, player + 0x10C0u, cy);
+    ge::vr::SetTickCrosshair(true, cx, ge::vr::AimFlipY() ? -cy : cy);
+  }
+}
+}  // namespace
+#endif
+
+// Mid-asm hook right after the game stores the player FOV (+126C); the next
+// instruction reloads it for the projection. During head-tracked play replace
+// it with the headset FOV. `player` is the struct being written.
+void ge_vr_fov_override(PPCRegister& player) {
+#ifdef GE_HAVE_VR
+  if (!g_vr_force_fov.load(std::memory_order_relaxed) || !player.u32) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  STF32(base, player.u32 + 0x126Cu, g_vr_fov_value.load(std::memory_order_relaxed));
+#else
+  (void)player;
+#endif
+}
+
 void ge_inject_keyboard(PPCRegister& /*r11*/) {
   ge_start_ctl_once();
 #ifdef GE_HAVE_VR
   ge::vr::StartIfEnabled();
 #endif
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+#ifdef GE_HAVE_VR
+  ge_vr_head_camera(base);
+#endif
 
   // Apply BeanTools community DATA bug-fixes once, before any level loads its
   // setup/fog/BG data. The data segment is live in guest RAM by the first input
@@ -1337,6 +1576,27 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
     ST16(base, GE_PAD0 + 10, 0);  // RY
     return;
   }
+
+#ifdef GE_HAVE_VR
+  // Quest Touch controllers -> slot-0 pad, merged with any real pad: buttons
+  // OR'd, triggers and stick axes take whichever input is pushed further.
+  {
+    ge::vr::PadState vp;
+    if (ge::vr::GetPad(vp)) {
+      auto merge_axis = [&](uint32_t off, int16_t v) {
+        const int16_t cur = static_cast<int16_t>(LD16(base, GE_PAD0 + off));
+        if (std::abs(int(v)) > std::abs(int(cur))) ST16(base, GE_PAD0 + off, uint16_t(v));
+      };
+      ST16(base, GE_PAD0 + 0, LD16(base, GE_PAD0 + 0) | vp.buttons);
+      base[GE_PAD0 + 2] = std::max<uint8_t>(base[GE_PAD0 + 2], vp.lt);
+      base[GE_PAD0 + 3] = std::max<uint8_t>(base[GE_PAD0 + 3], vp.rt);
+      merge_axis(4, vp.lx);
+      merge_axis(6, vp.ly);
+      merge_axis(8, vp.rx);
+      merge_axis(10, vp.ry);
+    }
+  }
+#endif
 
   // Mouse look runs every frame here, independent of the keyboard toggle. The
   // raw-mouse thread only accumulates deltas while the game is focused and the

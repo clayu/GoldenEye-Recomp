@@ -56,6 +56,8 @@ endif()
 if(REXSDK_DIR)
     target_include_directories(ge PRIVATE
         "${REXSDK_DIR}/thirdparty/imgui"
+        "${REXSDK_DIR}/thirdparty/renderdoc"
+        "${REXSDK_DIR}/thirdparty/vulkan-headers/include"
         "${CMAKE_CURRENT_BINARY_DIR}/rexglue-sdk/include")  # generated rex/version.h
     if(UNIX)
         # The source-tree SDK writes its shared libraries to its own out/ folder.

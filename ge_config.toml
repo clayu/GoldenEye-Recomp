@@ -310,3 +310,16 @@ name = "ge_ce_watch_sfx_save"
 registers = []
 after_instruction = false
 jump_address = 0x820C81B0
+# VR: force the player FOV right after the game writes it, so the projection is
+# built with the headset FOV even while the game's zoom easing (+1264..+1274)
+# is pulling it back to its own default. Active only during head-tracked play.
+[[midasm_hook]]
+address = 0x820B170C
+name = "ge_vr_fov_override"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CB640
+name = "ge_vr_fov_override"
+registers = ["r10"]
+after_instruction = true

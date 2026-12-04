@@ -18,6 +18,9 @@
 
 #include "ge_menu.h"
 #include "ge_postfx.h"
+#ifdef GE_HAVE_VR
+#include "ge_vr.h"
+#endif
 
 // Relaunch the current executable as a fresh process (implemented in
 // ge_hooks.cpp, which owns the Win32 includes). Used by the ONLINE menu's
@@ -68,6 +71,11 @@ class GeApp : public rex::ReXApp {
   // Register the ESC pause-menu keybind and create the always-on Post-FX
   // filter overlay once the ImGui drawer exists.
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+#ifdef GE_HAVE_VR
+    // Start the headset output with the app, so the boot sequence and menus
+    // are shown too (not only from the first in-game input poll).
+    ge::vr::StartIfEnabled();
+#endif
     // Window/taskbar title shown while running. Overrides the SDK default
     // ("ge <build stamp>"); the internal app name stays "ge" so ge.toml and the
     // user data dir are unchanged.
