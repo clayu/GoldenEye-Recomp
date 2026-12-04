@@ -164,8 +164,8 @@ REXCVAR_DEFINE_BOOL(ge_vr_reticle_auto_depth, true, "VR",
 REXCVAR_DEFINE_DOUBLE(ge_vr_reticle_distance, 500.0, "VR",
                       "Reticle distance in metres. The game image is mono (perceived at "
                       "infinity), so the reticle must be far away too or each eye sees it offset");
-REXCVAR_DEFINE_BOOL(ge_vr_auto_aim, true, "VR",
-                    "Keep the game's auto-aim on during head-tracked play");
+REXCVAR_DEFINE_BOOL(ge_vr_auto_aim, false, "VR",
+                    "Keep the game's auto-aim on during head-tracked play (off: it pulls the crosshair away from the hand)");
 REXCVAR_DEFINE_DOUBLE(ge_vr_recline, 0.0, "VR",
                       "Seated recline (degrees, + = leaning back): the game horizon is placed this "
                       "far above the real one so you can look ahead comfortably while reclined");
