@@ -1295,6 +1295,17 @@ void ge_ctl_shot(const std::string& path) {
 //   scanp <off_lo> <off_hi> <value> <tolerance>
 //                               log player-struct offsets whose float is close
 //   pokep <off> <value>         write a float into the player struct
+// Scripted controller input for unattended testing:
+//   pad <buttons hex> <ticks> [lx ly rx ry] [lt rt]
+// holds the XInput buttons and stick/trigger values on slot 0 for <ticks>
+// game ticks (60 per second), merged with real input.
+struct ScriptedPad {
+  std::atomic<int> ticks{0};
+  std::atomic<uint32_t> buttons{0};
+  std::atomic<int> lx{0}, ly{0}, rx{0}, ry{0}, lt{0}, rt{0};
+};
+ScriptedPad g_scripted_pad;
+
 uint32_t ge_ctl_player(uint8_t* base) {
   for (int i = 0; i < 4; ++i) {
     uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
@@ -1357,6 +1368,15 @@ void ge_ctl_memory(const std::string& line) {
       }
     }
     REXKRNL_INFO("GECTL findxz x={} z={} tol={}:{}", v, tol, v2, out);
+  } else if (c == "pad" && std::sscanf(line.c_str(), "%*s %x %u", &a, &b) == 2) {
+    int lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+    std::sscanf(line.c_str(), "%*s %*x %*u %d %d %d %d %d %d", &lx, &ly, &rx, &ry, &lt, &rt);
+    auto& sp = g_scripted_pad;
+    sp.buttons = a;
+    sp.lx = lx; sp.ly = ly; sp.rx = rx; sp.ry = ry; sp.lt = lt; sp.rt = rt;
+    sp.ticks = int(b);
+    REXKRNL_INFO("GECTL pad buttons={:04X} ticks={} sticks=({},{}) ({},{}) triggers={},{}", a, b,
+                 lx, ly, rx, ry, lt, rt);
   } else if (c == "pokep" && player && std::sscanf(line.c_str(), "%*s %x %f", &a, &v) == 2) {
     STF32(base, player + a, v);
     REXKRNL_INFO("GECTL pokep +{:X}={:g}", a, v);
@@ -1632,6 +1652,20 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
     }
   }
 #endif
+
+  // Scripted input from the dev control file ("pad" command).
+  if (g_scripted_pad.ticks.load(std::memory_order_relaxed) > 0) {
+    auto& sp = g_scripted_pad;
+    sp.ticks.fetch_sub(1, std::memory_order_relaxed);
+    ST16(base, GE_PAD0 + 0, LD16(base, GE_PAD0 + 0) | uint16_t(sp.buttons.load()));
+    base[GE_PAD0 + 2] = std::max<uint8_t>(base[GE_PAD0 + 2], uint8_t(sp.lt.load()));
+    base[GE_PAD0 + 3] = std::max<uint8_t>(base[GE_PAD0 + 3], uint8_t(sp.rt.load()));
+    const std::pair<uint32_t, int> axes[] = {{4, sp.lx.load()}, {6, sp.ly.load()},
+                                             {8, sp.rx.load()}, {10, sp.ry.load()}};
+    for (const auto& ax : axes) {
+      if (ax.second) ST16(base, GE_PAD0 + ax.first, uint16_t(int16_t(ax.second)));
+    }
+  }
 
   // Mouse look runs every frame here, independent of the keyboard toggle. The
   // raw-mouse thread only accumulates deltas while the game is focused and the
