@@ -1449,6 +1449,7 @@ constexpr uint32_t GE_VR_OFF_FOV = 0x126Cu;  // vertical FOV in degrees (default
 // Set each tick by ge_vr_head_camera: whether the head drives the camera, and
 // the FOV to force.
 std::atomic<bool> g_vr_force_fov{false};
+bool g_vr_aim_loop_reset = true;  // restart the motion-aim feedback loop
 std::atomic<float> g_vr_fov_value{60.f};
 void ge_vr_head_camera(uint8_t* base) {
   static bool have_prev = false;
@@ -1502,6 +1503,7 @@ void ge_vr_head_camera(uint8_t* base) {
   }
   if (!immersive) {
     have_prev = false;
+    g_vr_aim_loop_reset = true;
     g_vr_force_fov.store(false, std::memory_order_relaxed);
     ge::vr::SetTickRenderState(false, 0, 0, 60);
     ge::vr::SetStereoReplay(false);
@@ -1546,37 +1548,53 @@ void ge_vr_head_camera(uint8_t* base) {
     // Reticle: where the hand points, in the rendered view's screen terms.
     const float tan_v = std::tan(0.5f * fov * kDeg2Rad);
     const float tan_h = tan_v * (16.f / 9.f);
-    // Game crosshair/gun: the game turns these into a shot direction with
-    // its own FOV/aspect (ge_vr_aim_fov / ge_vr_aim_aspect), which can differ
-    // from the rendered one; scale so the shot goes where the hand points.
-    // Screen-normalised: +X = right; +Y = down (ge_vr_aim_flip_y reverses).
-    //
-    // The shot (sub_820A49A0: crosshair pixel +10A0/+10A4 plus spread) is
-    // unprojected with the game camera (struct at *0x8272D54C: +8 vertical
-    // FOV, +12 aspect), which keeps the game's own FOV (60, or the zoom FOV)
-    // even though the image is rendered at the headset FOV. Read it live;
-    // the last sane value covers a moment when it holds the VR FOV.
-    static float s_cam_fov = 60.f, s_cam_aspect = 16.f / 9.f;
-    if (const uint32_t cam = LD32(base, 0x8272D54Cu)) {
-      const float cf = LDF32(base, cam + 8u), ca = LDF32(base, cam + 12u);
-      if (cf > 1.f && cf < 170.f && std::fabs(cf - fov) > 0.01f) s_cam_fov = cf;
-      if (ca > 0.5f && ca < 4.f) s_cam_aspect = ca;
-    }
-    const float aim_fov = ge::vr::AimFovV() > 0.f ? ge::vr::AimFovV() : s_cam_fov;
-    const float aim_aspect = ge::vr::AimAspect() > 0.f ? ge::vr::AimAspect() : s_cam_aspect;
+    // Desired game crosshair (screen-normalised: +X right, +Y down). The
+    // override settings exist for experiments; 0 = the rendered FOV/aspect.
+    const float aim_fov = ge::vr::AimFovV() > 0.f ? ge::vr::AimFovV() : fov;
+    const float aim_aspect = ge::vr::AimAspect() > 0.f ? ge::vr::AimAspect() : 16.f / 9.f;
     const float aim_tan_v = std::tan(0.5f * aim_fov * kDeg2Rad);
     const float aim_tan_h = aim_tan_v * aim_aspect;
-    const float cx = clamp1(tx / aim_tan_h);
-    float cy = clamp1(ty / aim_tan_v);
-    // If the game's crosshair is pinned at its screen edge, show the reticle
-    // where the shot will really go, not where the hand points.
-    const float shot_x = cx * aim_tan_h / tan_h, shot_y = cy * aim_tan_v / tan_v;
-    if (ge::vr::AimFlipY()) cy = -cy;
-    STF32(base, player + 0x10A8u, cx);
-    STF32(base, player + 0x10ACu, cy);
-    STF32(base, player + 0x10BCu, cx);
-    STF32(base, player + 0x10C0u, cy);
+    const float want_x = clamp1(tx / aim_tan_h), want_y = clamp1(ty / aim_tan_v);
+    const float fy = ge::vr::AimFlipY() ? -1.f : 1.f;
+    // The game updates its crosshair after this hook every tick, easing it
+    // toward its own (stick) target, so what it shoots with falls short of
+    // what we write, more the further the gun is off-centre. Close the loop:
+    // read back where it ended up (+10A8/+10AC) and correct the next write
+    // until the two agree. The reticle shows where the game really aims.
+    static bool s_have = false;
+    if (g_vr_aim_loop_reset) {
+      s_have = false;
+      g_vr_aim_loop_reset = false;
+    }
+    static float s_wx = 0.f, s_wy = 0.f;
+    const float got_x = LDF32(base, player + 0x10A8u), got_y = fy * LDF32(base, player + 0x10ACu);
+    if (!s_have || !std::isfinite(got_x) || !std::isfinite(got_y)) {
+      s_wx = want_x;
+      s_wy = want_y;
+    } else {
+      auto clampw = [](float v) { return std::fmax(-3.f, std::fmin(3.f, v)); };
+      s_wx = clampw(s_wx + (want_x - got_x));
+      s_wy = clampw(s_wy + (want_y - got_y));
+    }
+    STF32(base, player + 0x10A8u, s_wx);
+    STF32(base, player + 0x10ACu, fy * s_wy);
+    STF32(base, player + 0x10BCu, s_wx);
+    STF32(base, player + 0x10C0u, fy * s_wy);
+    // Reticle at the game's actual crosshair (last tick's result), mapped
+    // into the rendered view.
+    const float shot_x = s_have ? clamp1(got_x) * aim_tan_h / tan_h : want_x * aim_tan_h / tan_h;
+    const float shot_y = s_have ? clamp1(got_y) * aim_tan_v / tan_v : want_y * aim_tan_v / tan_v;
+    s_have = true;
+    {
+      static int n = 0;
+      if (rex::cvar::GetFlagByName("ge_vr_debug_log") == "true" && ++n % 30 == 0) {
+        REXKRNL_INFO("GEVRAIM want=({:.3f},{:.3f}) got=({:.3f},{:.3f}) write=({:.3f},{:.3f})",
+                     want_x, want_y, got_x, got_y, s_wx, s_wy);
+      }
+    }
     ge::vr::SetTickCrosshair(true, shot_x, shot_y);
+  } else {
+    g_vr_aim_loop_reset = true;
   }
 }
 }  // namespace
