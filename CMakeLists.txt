@@ -22,6 +22,12 @@ set(GE_SOURCES
     src/ge_ce_patches.cpp
 )
 
+# OpenXR headset output (Linux). Built only when the OpenXR loader is found.
+find_package(OpenXR CONFIG QUIET)
+if(OpenXR_FOUND AND UNIX)
+    list(APPEND GE_SOURCES src/ge_vr.cpp)
+endif()
+
 if(WIN32)
     # Embed the application icon (GoldenEye.rc -> "MAINICON"). Use LLVM's resource
     # compiler since the toolchain is clang/lld (MSVC rc.exe may not be on PATH).
@@ -39,6 +45,11 @@ endif()
 set_target_properties(ge PROPERTIES OUTPUT_NAME "GoldenEye")
 
 rexglue_setup_target(ge)
+
+if(OpenXR_FOUND AND UNIX)
+    target_compile_definitions(ge PRIVATE GE_HAVE_VR=1)
+    target_link_libraries(ge PRIVATE OpenXR::openxr_loader ${CMAKE_DL_LIBS})
+endif()
 
 # When building against the SDK source tree (REXSDK_DIR), ImGui's headers and
 # the generated version header are not exported by the SDK targets, so add them here.

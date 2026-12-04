@@ -24,6 +24,7 @@
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/ui/presenter.h>
+#include "ge_vr.h"
 #include <rex/system/xthread.h>
 #include <rex/system/kernel_state.h>
 #include <cstdio>
@@ -1308,6 +1309,9 @@ void ge_start_ctl_once() {
 
 void ge_inject_keyboard(PPCRegister& /*r11*/) {
   ge_start_ctl_once();
+#ifdef GE_HAVE_VR
+  ge::vr::StartIfEnabled();
+#endif
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
 
   // Apply BeanTools community DATA bug-fixes once, before any level loads its
