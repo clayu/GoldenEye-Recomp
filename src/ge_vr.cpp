@@ -1661,59 +1661,52 @@ class VrOutput {
     return false;
   }
 
-  void PollMsgFile() {
-    if (++msg_poll_ % 36) return;
+  // Reads path (small files only); a missing file reads as empty. Returns
+  // true when the text changed.
+  static bool ReadIfChanged(const char* path, std::filesystem::file_time_type& mtime,
+                            std::string& text) {
     std::error_code ec;
-    const auto mt = std::filesystem::last_write_time("ge_msg", ec);
+    const auto mt = std::filesystem::last_write_time(path, ec);
     if (ec) {
-      if (msg_visible_ || !msg_text_.empty()) msg_dirty_ = true;
-      msg_text_.clear();
-      return;
+      mtime = {};
+      if (text.empty()) return false;
+      text.clear();
+      return true;
     }
-    if (mt == msg_mtime_ && !msg_text_.empty()) return;
-    msg_mtime_ = mt;
-    std::ifstream in("ge_msg", std::ios::binary);
+    mtime = mt;  // not trusted on FUSE mounts: always compare the contents
+    std::ifstream in(path, std::ios::binary);
     std::stringstream ss;
     ss << in.rdbuf();
     std::string t = ss.str();
-    while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
-    if (t != msg_text_) {
-      msg_text_ = std::move(t);
-      msg_dirty_ = true;
-    }
+    while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
+    if (t == text) return false;
+    text = std::move(t);
+    return true;
   }
 
-  // Draw msg_text_ into an RGBA image: dark translucent card, orange border,
-  // white monospace text, wrapped at word boundaries.
-  bool RenderMsg() {
-    if (!LoadMsgFont()) return false;
-    std::vector<uint8_t> px(kMsgW * kMsgH * 4, 0);
-    constexpr int kBorder = 6, kPad = 22;
-    for (uint32_t y = 0; y < kMsgH; ++y) {
-      for (uint32_t x = 0; x < kMsgW; ++x) {
-        uint8_t* p = &px[(y * kMsgW + x) * 4];
-        const bool edge = x < kBorder || y < kBorder || x >= kMsgW - kBorder || y >= kMsgH - kBorder;
-        if (edge) {
-          p[0] = 255; p[1] = 140; p[2] = 0; p[3] = 255;  // orange
-        } else {
-          p[0] = p[1] = p[2] = 0; p[3] = 215;            // black, mostly opaque
-        }
-      }
-    }
-    const float px_h = 30.f;
-    const float scale = stbtt_ScaleForPixelHeight(&msg_font_, px_h);
-    int asc = 0, desc = 0, gap = 0, adv = 0, lsb = 0;
-    stbtt_GetFontVMetrics(&msg_font_, &asc, &desc, &gap);
-    stbtt_GetCodepointHMetrics(&msg_font_, 'M', &adv, &lsb);
-    const float advance = adv * scale;
-    const int line_h = int((asc - desc + gap) * scale + 2.f);
-    const int cols = int((kMsgW - 2 * kPad) / advance);
-    const int rows = (kMsgH - 2 * kPad) / line_h;
+  // ./ge_msg: messages to the player. ./ge_typing: the line the player is
+  // typing on the PC (written live by ge_type.py; present only while it runs).
+  std::filesystem::file_time_type typing_mtime_{};
+  std::string typing_text_;
+  bool typing_active_ = false;
 
-    // Word wrap (ASCII; other bytes become '?').
+  void PollMsgFile() {
+    if (++msg_poll_ % 4) return;  // ~every 4 frames, so typing feels live
+    std::error_code ec;
+    const bool active = std::filesystem::exists("ge_typing", ec);
+    if (active != typing_active_) {
+      typing_active_ = active;
+      msg_dirty_ = true;
+    }
+    if (ReadIfChanged("ge_typing", typing_mtime_, typing_text_)) msg_dirty_ = true;
+    if (msg_poll_ % 32 == 0 && ReadIfChanged("ge_msg", msg_mtime_, msg_text_)) msg_dirty_ = true;
+  }
+
+  // Word wrap to cols (ASCII; other bytes become '?').
+  static std::vector<std::string> WrapText(const std::string& text, int cols) {
     std::vector<std::string> lines;
     std::string para;
-    std::istringstream all(msg_text_);
+    std::istringstream all(text);
     while (std::getline(all, para)) {
       if (!para.empty() && para.back() == '\r') para.pop_back();
       for (char& c : para) {
@@ -1733,16 +1726,50 @@ class VrOutput {
         while (!para.empty() && para.front() == ' ') para.erase(0, 1);
       }
     }
-    if (int(lines.size()) > rows) {
-      lines.resize(rows);
-      lines.back() = lines.back().substr(0, std::max(0, cols - 3)) + "...";
-    }
+    return lines;
+  }
+
+  // Draw the panel into an RGBA image: dark card with an orange border and
+  // white monospace text; while ge_type.py runs, an input box along the
+  // bottom shows the line being typed (cyan border).
+  bool RenderMsg() {
+    if (!LoadMsgFont()) return false;
+    std::vector<uint8_t> px(kMsgW * kMsgH * 4, 0);
+    constexpr int kBorder = 6, kPad = 22, kInputRows = 3;
+    const float px_h = 30.f;
+    const float scale = stbtt_ScaleForPixelHeight(&msg_font_, px_h);
+    int asc = 0, desc = 0, gap = 0, adv = 0, lsb = 0;
+    stbtt_GetFontVMetrics(&msg_font_, &asc, &desc, &gap);
+    stbtt_GetCodepointHMetrics(&msg_font_, 'M', &adv, &lsb);
+    const float advance = adv * scale;
+    const int line_h = int((asc - desc + gap) * scale + 2.f);
+    const int cols = int((kMsgW - 2 * kPad) / advance);
+    // Input box geometry (y range), only while typing is active.
+    const int input_h = typing_active_ ? kInputRows * line_h + 2 * kPad : 0;
+    const int input_top = int(kMsgH) - input_h;
+
+    auto fill = [&](int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+      for (int y = std::max(0, y0); y < std::min(int(kMsgH), y1); ++y)
+        for (int x = std::max(0, x0); x < std::min(int(kMsgW), x1); ++x) {
+          uint8_t* p = &px[(size_t(y) * kMsgW + x) * 4];
+          p[0] = r; p[1] = g; p[2] = b; p[3] = a;
+        }
+    };
+    auto frame = [&](int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t b) {
+      fill(x0, y0, x1, y0 + kBorder, r, g, b, 255);
+      fill(x0, y1 - kBorder, x1, y1, r, g, b, 255);
+      fill(x0, y0, x0 + kBorder, y1, r, g, b, 255);
+      fill(x1 - kBorder, y0, x1, y1, r, g, b, 255);
+    };
+    fill(0, 0, kMsgW, kMsgH, 0, 0, 0, 215);
+    frame(0, 0, kMsgW, input_h ? input_top + kBorder : kMsgH, 255, 140, 0);
+    if (input_h) frame(0, input_top, kMsgW, kMsgH, 0, 200, 255);
 
     std::vector<uint8_t> glyph;
-    for (size_t li = 0; li < lines.size(); ++li) {
-      const int base_y = kPad + int(li) * line_h + int(asc * scale);
-      for (size_t ci = 0; ci < lines[li].size(); ++ci) {
-        const int cp = lines[li][ci];
+    auto draw_line = [&](const std::string& line, int top, int clip_y0, int clip_y1) {
+      const int base_y = top + int(asc * scale);
+      for (size_t ci = 0; ci < line.size(); ++ci) {
+        const int cp = line[ci];
         if (cp == ' ') continue;
         int x0, y0, x1, y1;
         stbtt_GetCodepointBitmapBox(&msg_font_, cp, scale, scale, &x0, &y0, &x1, &y1);
@@ -1754,8 +1781,7 @@ class VrOutput {
         for (int gy = 0; gy < gh; ++gy) {
           for (int gx = 0; gx < gw; ++gx) {
             const int X = ox + gx, Y = oy + gy;
-            if (X < kBorder || Y < kBorder || X >= int(kMsgW) - kBorder || Y >= int(kMsgH) - kBorder)
-              continue;
+            if (X < kBorder || X >= int(kMsgW) - kBorder || Y < clip_y0 || Y >= clip_y1) continue;
             const float a = glyph[size_t(gy) * gw + gx] / 255.f;
             if (a <= 0.f) continue;
             uint8_t* p = &px[(size_t(Y) * kMsgW + X) * 4];
@@ -1765,6 +1791,26 @@ class VrOutput {
           }
         }
       }
+    };
+
+    // Messages: as many lines as fit above the input box.
+    const int msg_bottom = (input_h ? input_top : int(kMsgH)) - kPad;
+    const int rows = std::max(1, (msg_bottom - kPad) / line_h);
+    std::vector<std::string> lines = WrapText(msg_text_, cols);
+    if (int(lines.size()) > rows) {
+      lines.resize(rows);
+      lines.back() = lines.back().substr(0, std::max(0, cols - 3)) + "...";
+    }
+    for (size_t li = 0; li < lines.size(); ++li)
+      draw_line(lines[li], kPad + int(li) * line_h, kBorder, msg_bottom + kPad - kBorder);
+
+    // Input: the tail of the typed line, with a cursor.
+    if (input_h) {
+      std::vector<std::string> in = WrapText("> " + typing_text_ + "_", cols);
+      if (int(in.size()) > kInputRows) in.erase(in.begin(), in.end() - kInputRows);
+      for (size_t li = 0; li < in.size(); ++li)
+        draw_line(in[li], input_top + kPad + int(li) * line_h, input_top + kBorder,
+                  int(kMsgH) - kBorder);
     }
     if (!EnsureSwapchain(msg_, kMsgW, kMsgH)) return false;
     return UploadPixels(msg_, kMsgW, kMsgH, px);
@@ -1778,7 +1824,7 @@ class VrOutput {
     PollMsgFile();
     if (msg_dirty_) {
       msg_dirty_ = false;
-      msg_visible_ = !msg_text_.empty() && RenderMsg();
+      msg_visible_ = (!msg_text_.empty() || typing_active_) && RenderMsg();
     }
     if (!msg_visible_) return;
     msg_layer_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
