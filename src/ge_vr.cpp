@@ -522,7 +522,7 @@ void Process(const Pair& pr, int parity) {
   double z_m = d_ndc > 1e-5 ? ipd_m * p00 / d_ndc : 1000.0;  // 0 disparity: far away
   z_m = std::clamp(z_m, 0.15, 1000.0);
   static int log_count = 0;
-  if (++log_count % 120 == 0 || REXCVAR_GET(ge_vr_stereo_debug)) {
+  if (REXCVAR_GET(ge_vr_debug_log) && ++log_count % 30 == 0) {
     REXLOG_INFO("GEVRDEPTH disparity {:.2f} px -> {:.2f} m (best cost {:.1f}, median {:.1f}, "
                 "contrast {:.1f}, {})",
                 sub, z_m, cost[best], median, sd_l, confident ? "ok" : "rejected");
