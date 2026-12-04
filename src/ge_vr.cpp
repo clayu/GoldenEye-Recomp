@@ -871,14 +871,19 @@ struct Swapchain {
 
 class VrOutput {
  public:
-  void Run() {
+  // Returns false if the session could not be set up (no runtime, headset
+  // not connected...); true once a session ran and ended.
+  bool Run(bool log_failure) {
     if (!LoadVulkanLoader()) {
-      REXLOG_ERROR("GEVR: libvulkan.so.1 not found");
-      return;
+      if (log_failure) REXLOG_ERROR("GEVR: libvulkan.so.1 not found");
+      return false;
     }
     if (!InitXr() || !InitVulkan() || !InitSession()) {
-      REXLOG_ERROR("GEVR: initialisation failed; VR output disabled");
-      return;
+      if (log_failure) {
+        REXLOG_WARN("GEVR: VR session setup failed (no OpenXR runtime or headset?); retrying");
+      }
+      Teardown();
+      return false;
     }
     REXLOG_INFO("GEVR: OpenXR session created ({})", runtime_name_);
     capture_thread_ = std::thread([this] { CaptureLoop(); });
@@ -886,6 +891,7 @@ class VrOutput {
     stop_capture_ = true;
     capture_thread_.join();
     Teardown();
+    return true;
   }
 
   // Release the session, the OpenXR instance and this thread's Vulkan device
@@ -2219,13 +2225,24 @@ void StartIfEnabled() {
     // stopped it, WiVRn restarted, a lost session, or ge_vr_restart), build a
     // fresh one. Frame sharing re-imports on its own; the game-side producer
     // and its exported images are unaffected.
-    for (int attempt = 0;; ++attempt) {
+    // Failed setups back off from 2 s up to 30 s and are logged on the first
+    // failure and then every tenth, so a missing runtime doesn't flood the log.
+    int failures = 0;
+    for (;;) {
+      bool ran;
       {
         VrOutput out;
-        out.Run();
+        ran = out.Run(failures % 10 == 0);
       }
-      REXLOG_INFO("GEVR: rebuilding the VR session (attempt {})", attempt + 1);
-      std::this_thread::sleep_for(std::chrono::seconds(2));
+      int delay_s = 2;
+      if (ran) {
+        failures = 0;
+        REXLOG_INFO("GEVR: session ended; rebuilding it");
+      } else {
+        ++failures;
+        delay_s = std::min(30, 2 << std::min(failures - 1, 4));
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(delay_s));
     }
   }).detach();
 }
